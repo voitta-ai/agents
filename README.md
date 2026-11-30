@@ -630,6 +630,44 @@ marked seen. With a gate set, the item list the model reads also carries each
 item's score and the scorer's reasons; without one it does not, so a digest
 configured before this existed reads exactly the prompt it always did.
 
+### Events from a digest's items: `calendar_card`
+
+A digest can say that a post announced ten events; it cannot hand them over.
+`calendar_card` makes the `digest` destination post a second message after a
+non-empty digest, with one row per event the run's items announce: the title
+linked to its join URL, the start in `timezone`, and an "Add to calendar"
+button that opens Google Calendar with the event prefilled. Nothing is created
+until the reader saves it, and a link button needs no listener, so it works
+through an incoming webhook.
+
+```json
+"calendar_card": {
+  "timezone": "America/Los_Angeles",
+  "duration_minutes": 60,
+  "guests": ["<you>@<domain>", "<you>@<other-domain>"],
+  "title": "Events"
+}
+```
+
+`timezone` (IANA, required) is the zone the card shows times in. `guests` are
+added to every event (Google's `add` parameter), which is how one person puts an
+event on several of their own calendars; Google asks whether to send the
+invitations on save. The addresses travel inside the link, so everyone in the
+channel can read them. Posts rarely give an end time, so each event lasts
+`duration_minutes` (default 60), and the card says so.
+
+The model only extracts each event's title, date, start and zone as the post
+writes them; the code computes the instant and builds the link, maps US zone
+abbreviations (`EST` is a fixed-offset zoneinfo key, so passing it through would
+put summer events an hour off), and drops events dated implausibly far from the
+run, which is what a wrong guessed year looks like. A card that fails is
+reported in the channel and on stderr, but does not fail the run: the digest is
+already posted.
+
+A long announcement may need `max_item_chars` (default 800), the share of each
+item's text the digest model is shown; the card's extraction reads up to 4000
+characters per item regardless.
+
 Steps are **action** plugins, the fourth kind (`docs/PLUGIN-CONTRACT.md`).
 Later steps see earlier results by `{name}` templating over the proposal's
 payload merged with each step's returned dict. Shipped:
