@@ -96,8 +96,11 @@ a guarantee that can be switched off in a config file is not one.
     permalink from `chat.getPermalink`, or a constructed archive link where
     that method is refused (see below). `meta` carries `workspace`,
     `channel` (the name), `user` (display name), `reply_count`,
-    `permalink_source` (`"api"` or `"constructed"`) and
-    `transport: "session"`.
+    `permalink_source` (`"api"` or `"constructed"`), `posted` (ISO 8601,
+    UTC) and `transport: "session"`.
+  - A message's text is its `text` plus, when they say more, the text of
+    its header, section and context blocks: a bot post often carries its
+    content only in blocks and leaves `text` as a one-line fallback.
   - `meta["job_url"]` is the message's first http(s) link, read out of
     Slack's `<url|label>` markup (or, for a client that does not use it, out
     of the prose), and `meta["apply_url"]` a later link whose
@@ -181,6 +184,7 @@ import os
 import re
 import sys
 import time
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 import requests
@@ -263,6 +267,46 @@ _URL_BRACKETS = (("(", ")"), ("[", "]"), ("{", "}"))
 _USER_AGENT = "Mozilla/5.0"
 _PAGE_LIMIT = 200
 _MAX_RATE_LIMIT_RETRIES = 5
+
+
+def _blocks_text(message: dict[str, Any]) -> str:
+    """The readable text a message carries in its Block Kit blocks.
+
+    A bot or app post often puts its whole content in `blocks` and leaves
+    `text` as the notification fallback: a weekly events announcement whose
+    `text` is one headline, "10 events this week", and whose ten events exist
+    only in section blocks. Reading `text` alone handed the digest that one
+    line, and the model reported the post as routine. Header, section (text and
+    fields) and context blocks are read. `rich_text` is not: it is what a human
+    message's composer writes, and it repeats `text`.
+    """
+    parts: list[str] = []
+    for block in message.get("blocks") or []:
+        kind = block.get("type")
+        if kind in ("header", "section"):
+            text = (block.get("text") or {}).get("text", "")
+            if text:
+                parts.append(text)
+            for field in block.get("fields") or []:
+                if field.get("text"):
+                    parts.append(field["text"])
+        elif kind == "context":
+            for element in block.get("elements") or []:
+                if element.get("type") in ("mrkdwn", "plain_text") and element.get("text"):
+                    parts.append(element["text"])
+    retval = "\n".join(parts)
+    return retval
+
+
+def _message_text(message: dict[str, Any]) -> str:
+    """`text`, followed by its block text when the blocks say something more."""
+    text = message.get("text", "")
+    blocks = _blocks_text(message)
+    if blocks and blocks.strip() not in text:
+        retval = f"{text}\n{blocks}" if text else blocks
+    else:
+        retval = text
+    return retval
 
 
 def _link_meta(text: str) -> dict[str, str]:
@@ -763,7 +807,7 @@ class _SessionTransport:
     def _signal(self, channel_name: str, channel_id: str, message: dict[str, Any]) -> Signal:
         ts = message["ts"]
         reply_count = int(message.get("reply_count") or 0)
-        lines = [message.get("text", "")]
+        lines = [_message_text(message)]
         if self._include_threads and reply_count > 0:
             lines.extend(self._replies_text(channel_id, ts))
         permalink, permalink_source = self._permalink(channel_id, ts)
@@ -779,6 +823,9 @@ class _SessionTransport:
                 "reply_count": reply_count,
                 "permalink_source": permalink_source,
                 "transport": "session",
+                # When it was posted, so a reader can resolve "Wednesday,
+                # December 2" to a year (the digest's calendar card does).
+                "posted": datetime.fromtimestamp(float(ts), timezone.utc).isoformat(),
                 # From the parent message only: a reply's links belong to the
                 # reply, and folding them in would attach someone else's link
                 # to this signal.

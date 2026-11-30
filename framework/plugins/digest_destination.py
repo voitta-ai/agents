@@ -98,12 +98,23 @@ model each item's score and the scorer's reasons, and an ungated one does not
 unless `show_scores` says otherwise, so a digest that was running before
 either change reads exactly the prompt it always did.
 
+`max_item_chars` (default 800) is how much of each item's text the model is
+shown. A weekly events announcement runs past 800 characters, and a cut at
+800 dropped the second half of the week from the digest without a trace.
+
+`calendar_card` posts a second message after a non-empty digest: the events
+the run's items announce, each with an "Add to calendar" link button. See
+`framework/calendar_card.py` for its config and why the model only extracts.
+
 Contract: see docs/PLUGIN-CONTRACT.md.
 """
 from __future__ import annotations
 
 import json
 
+import requests
+
+from framework.calendar_card import CalendarCard, build_calendar_card, warn
 from framework.interfaces import Destination, ScoredSignal
 from framework.llm import LLMClient, LLMError, build_client
 from framework.registry import register_destination
@@ -232,6 +243,8 @@ class DigestDestination:
         min_score: int = 0,
         show_scores: bool | None = None,
         identity: SlackIdentity | None = None,
+        calendar_card: CalendarCard | None = None,
+        max_item_chars: int = 800,
     ):
         self.transport = transport
         self.llm = llm
@@ -249,6 +262,8 @@ class DigestDestination:
         # before this option existed gets. See `_render_items`.
         self.show_scores = min_score > 0 if show_scores is None else show_scores
         self.identity = identity or SlackIdentity()
+        self.calendar_card = calendar_card
+        self.max_item_chars = max_item_chars
         self._buffered: list[ScoredSignal] = []
 
     def send(self, scored: ScoredSignal) -> None:
@@ -288,7 +303,7 @@ class DigestDestination:
                 line += f"\n  why: {'; '.join(scored.reasons)}"
             body = sig.text.strip()
             if body and body != head:
-                line += f"\n  {body[:800]}"
+                line += f"\n  {body[: self.max_item_chars]}"
             lines.append(line)
         retval = "\n".join(lines)
         return retval
@@ -425,7 +440,36 @@ class DigestDestination:
             return
 
         self._post(f"{header}\n\n{rendered['body_md']}\n\n{rendered['footer']}")
+        if self.calendar_card is not None:
+            self._post_calendar_card(self.calendar_card)
         self._buffered.clear()
+
+    def _post_calendar_card(self, card: CalendarCard) -> None:
+        """The events the run's items announce, as a second message (see framework/calendar_card.py).
+
+        Posted only when there are events. A failure here is said in the channel
+        and on stderr but does not fail the run: the digest is already posted,
+        and failing would leave its signals unseen, so the next run would post
+        the same digest again to retry a card.
+        """
+        try:
+            events, dropped = card.extract(self._buffered[: self.max_signals])
+            if events:
+                post_message(
+                    self.transport,
+                    f"{card.title}: {len(events)} event(s)",
+                    timeout=self.timeout,
+                    identity=self.identity,
+                    blocks=card.blocks(events, dropped),
+                )
+            elif dropped:
+                warn(f"{dropped} event(s) unreadable or out of range, none usable; no card posted")
+        except (LLMError, RuntimeError, requests.RequestException) as exc:
+            warn(str(exc))
+            try:
+                self._post(f"**{card.title}**\n\n:warning: calendar card not posted — {exc}")
+            except (RuntimeError, requests.RequestException) as again:
+                warn(f"and the warning could not be posted either: {again}")
 
 
 @register_destination("digest")
@@ -496,5 +540,7 @@ def build(cfg: dict) -> Destination:
         min_score=int(cfg.get("min_score", 0)),
         show_scores=show_scores,
         identity=identity_from_config(cfg, "digest destination"),
+        max_item_chars=int(cfg.get("max_item_chars", 800)),
+        calendar_card=build_calendar_card(cfg["calendar_card"], llm) if cfg.get("calendar_card") else None,
     )
     return retval
