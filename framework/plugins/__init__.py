@@ -23,6 +23,8 @@ Later additions:
     composites, and a search engine as a source
   - `signal-messenger` destination (issue #120) - Signal, through the
     `signal-cli` binary against an account this deployment owns
+  - `rss` source (issue #149) - a feed as a source, so something else can watch
+    continuously and we read what it found
 
 Why a table rather than eight import statements (issue #39). Importing every
 plugin unconditionally means one plugin's optional third-party dependency can
@@ -80,6 +82,7 @@ _PLUGIN_MODULES: dict[str, tuple[str, ...]] = {
     "multi_source": ("multi",),
     "reddit_source": ("reddit",),
     "regex_scorer": ("regex",),
+    "rss_source": ("rss",),
     "signal_destination": ("signal-messenger",),
     "slack_destination": ("slack",),
     "slack_draft_action": ("slack-draft",),
