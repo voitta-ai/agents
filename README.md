@@ -733,6 +733,45 @@ webhook can post between them. Only the
 Slack rendering changes: `body_md` in a recorded proposal, which is what a
 WordPress publish step later sends, stays Markdown.
 
+### A feed instead of a sweep: Google Alerts as a source
+
+Every other source here pulls, and pays for it — the reddit source in rate
+limits, the websearch source in credits per query. The `rss` source (issue #149)
+is the other shape: something else watches continuously and publishes what it
+found.
+
+```json
+"source": {
+  "type": "rss",
+  "feeds": ["https://www.google.com/alerts/feeds/<alert-id>/<feed-id>"],
+  "limit_per_feed": 25
+}
+```
+
+A run costs one conditional GET per feed, there is no quota and no terms
+question, and an alert catches things that happened between runs instead of
+sampling at them. Nothing in the plugin is Alerts-specific beyond two
+documented behaviours, and an ordinary blog or forum feed works the same way.
+
+**Treat an Alerts feed URL as a credential.** Anyone holding it reads that
+alert. It belongs in the workspace config, which is private, and never in this
+repo.
+
+Two things about Alerts feeds that are easy to get wrong, both handled:
+
+- **Its links are redirectors.** Every entry links to
+  `google.com/url?...&url=<the real page>`, so the page the lead lives on is a
+  query parameter. Unwrapped, or a reader gets a Google redirect and two alerts
+  on one page look like two different pages.
+- **Its guids are per-hit, not per-page.** The entry id is a serial unique to
+  that alert's delivery, so two alerts matching one page carry two guids and
+  keying dedupe on the guid delivers the page twice. For those entries the
+  unwrapped URL is the id instead; every other feed keeps its guid, which is
+  what a guid is for.
+
+As everywhere else, per-feed counts go to stderr, every failed feed is named,
+and a run where every feed failed raises rather than reporting zero entries.
+
 ### Two ways to reach Slack, and why the second one matters
 
 A Slack destination (`slack`, `digest`) and the `slack-post` action name either
