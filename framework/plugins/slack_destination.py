@@ -141,11 +141,17 @@ class SlackDestination:
         be able to tell those apart without re-reading.
         """
         sig = scored.signal
+        meta = sig.meta if isinstance(sig.meta, dict) else {}
         body = sig.text
-        if compact and isinstance(sig.meta, dict) and sig.meta.get("title"):
-            body = sig.meta["title"]
+        if compact and meta.get("title"):
+            body = meta["title"]
         text = f"**[{scored.score}]** {body}"
-        if sig.url:
+        parent_url = str(meta.get("parent_url") or "").strip()
+        if parent_url:
+            # A comment-level lead: the signal's own url IS the parent page, so
+            # posting it bare would read as the lead's source. See below.
+            text += self._comment_context(meta, parent_url)
+        elif sig.url:
             text += f"\n{sig.url}"
         if route.show_reasons and scored.reasons:
             # A blank line and italics, because the two halves of this message
@@ -194,6 +200,40 @@ class SlackDestination:
             if scored.score >= route.min_score:
                 return route
         return None
+
+    def _comment_context(self, meta: dict, parent_url: str) -> str:
+        """The lines that make a comment-level lead readable (issue #151).
+
+        A signal carrying `parent_url` is a comment under someone else's post
+        (issues #138, #147): the comment is the lead and the page is context.
+        Rendered as the page's own url -- which is what every other signal's url
+        means -- the message reads as though the vendor who wrote the post were
+        the lead. So the link is labelled as the post being replied to, and the
+        commenter's self-identification is named next to it.
+
+        Two people appear in this message and they are not the same person.
+        #138's verification is exactly that a reader can tell them apart, which
+        is why the label says "someone else's post" rather than just linking it.
+
+        Keyed on meta, never on a source or a platform: any source setting these
+        keys gets this rendering, and a signal without `parent_url` is untouched.
+        """
+        lines = []
+        business = str(meta.get("business") or "").strip()
+        phrase = str(meta.get("phrase") or "").strip()
+        if business:
+            lines.append(f"_The commenter:_ {business}")
+        elif phrase:
+            # The phrase that matched is the evidence of self-identification,
+            # and it is what a reader checks first: a lead found by "I own a"
+            # is a different claim from one found by "we are a small".
+            lines.append(f'_The commenter self-identified with_ "{phrase}"')
+        title = str(meta.get("parent_title") or "").strip()
+        lines.append(
+            f"_Comment under someone else's post:_ {title + ' — ' if title else ''}{parent_url}"
+        )
+        retval = "\n" + "\n".join(lines)
+        return retval
 
     def accepts(self, scored: ScoredSignal) -> bool:
         """Whether any route would post this signal. No model call, no post.
