@@ -14,8 +14,9 @@
       "dentistry"
     ],
     "delay_seconds": 2.0,
+    "_auth_comment": "Omitting 'auth' reads the public RSS feeds, which is why this example runs with no credential. Expect to need the other transport: from 2026-11-17 every /new.rss request from one address returned 404 or 429 and the deployment this example came from failed 77 consecutive runs. For that, add \"auth\": \"oauth\" plus \"client_id_env\": \"REDDIT_CLIENT_ID\" and \"client_secret_env\": \"REDDIT_CLIENT_SECRET\", and create a Reddit app of type 'script'. Missing credentials then raise rather than falling back to RSS. See 'Reddit over OAuth' in the README.",
     "include_rules": true,
-    "_rules_comment": "include_rules fetches /r/<sub>/about/rules.json once per subreddit per run - public and unauthenticated - and attaches the rules bearing on self-promotion to each signal's meta as 'subreddit_rules'. The drafter below is shown them so a draft reply obeys the community's own rule rather than a generalisation about what communities usually allow. A failed rules fetch degrades a lead rather than losing one: it is recorded in rule_errors and does not count toward the all-feeds-failed check."
+    "_rules_comment": "include_rules fetches each subreddit's rules once per run and attaches the rules bearing on self-promotion to each signal's meta as 'subreddit_rules'. The drafter below is shown them so a draft reply obeys the community's own rule rather than a generalisation about what communities usually allow. A failed rules fetch degrades a lead rather than losing one: it is recorded in rule_errors and does not count toward the all-feeds-failed check. Unauthenticated, that fetch has 403ed since about 2026-10, so every draft treats self-promotion as forbidden until either 'rules' is hand-kept per subreddit or auth is 'oauth', which reads them from oauth.reddit.com."
   },
   "scorer": {
     "type": "regex",
