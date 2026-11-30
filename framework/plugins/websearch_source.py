@@ -15,6 +15,49 @@ search-engine-as-source. A `site:linkedin.com/posts` query and a
       "fetch_page": true
     }
 
+## One signal per self-identifying passage (issue #138)
+
+By default this source emits one Signal per *result page*. With
+`self_identification` set it emits one Signal per **passage inside the page that
+contains one of those phrases**, which is what the comment-level funnel needs:
+
+    "source": {
+      "type": "websearch",
+      "backend": "firecrawl",
+      "queries": ["\"I own a\" invoices paperwork"],
+      "fetch_page": true,
+      "self_identification": ["I own a", "I run a", "we are a small"],
+      "passage_chars": 600
+    }
+
+The funnel exists because the post-level one was measured dead: two search
+backends each put zero posts at the scoring gate, and a 1,417-post corpus
+yielded 2 with real buyer pain, 1,184 of them written by vendors. What that work
+found alive was a different shape — a business owner identifying themselves in a
+*comment* under someone else's post, where the post itself is vendor copy. So
+the lead is the passage, the page is only its context.
+
+Three consequences, each deliberate:
+
+  - **The scorer sees the passage alone.** `Signal.text` is the passage; the
+    page's title and URL ride in `meta` as `parent_title` / `parent_url` for the
+    destination to render. Scoring the whole page would score the vendor's post
+    instead of the owner's comment, which is the defect this mode exists to fix.
+  - **A window, not a DOM query.** The passage is `passage_chars` of visible
+    text centred on the matched phrase. This source refuses to depend on a
+    page's markup holding still — the retired LinkedIn scraper broke silently
+    against a changed DOM while still reporting successful runs — and a comment
+    container has no stable shape across sites. The cost is that a window can
+    straddle two comments; a person reads the lead either way.
+  - **The id is content-addressed**, `<page>#p=<hash>`, because flat text has no
+    comment permalink to key on. An edited comment is therefore a new signal.
+    That is the right way round: re-reading an edited comment is cheap, and
+    missing one is a lost lead.
+
+`self_identification` requires `fetch_page`. A phrase found in a search snippet
+is not a comment: snippets run about 150 characters, which was measured too
+short to carry a job, a workaround or a budget.
+
 Why a search API rather than a scraped SERP: it is documented and takes a key,
 so nothing here depends on a page's markup holding still. The retired LinkedIn
 scraper broke silently against a changed DOM while still reporting successful
@@ -115,6 +158,7 @@ Contract: see docs/PLUGIN-CONTRACT.md.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import sys
 import time
@@ -153,6 +197,11 @@ _TRACKING_PARAMS = frozenset(
         "_ga",
     }
 )
+
+# Wide enough to carry a comment's own sentences, short enough that a window
+# rarely swallows the next comment whole. Measured against nothing: it is a
+# starting value to tune once a real sweep has been read.
+_DEFAULT_PASSAGE_CHARS = 600
 
 # Elements whose contents are code or styling, never prose.
 _SKIP_TAGS = frozenset({"script", "style", "noscript", "template", "svg"})
@@ -199,6 +248,58 @@ def _visible_text(html: str) -> str:
     return retval
 
 
+def _passages(text: str, phrases: list[str], width: int, limit: int) -> list[tuple[str, str]]:
+    """(phrase, passage) for each self-identifying phrase found in `text`.
+
+    A passage is `width` characters of context around the match, trimmed to
+    whitespace at both ends so a lead does not begin or end mid-word.
+    Overlapping matches collapse into the first passage that covers them: two
+    phrases in one sentence are one comment, not two leads.
+
+    The window is weighted *after* the match rather than centred on it, by about
+    seven to one. "I own a ..." introduces the problem rather than concluding
+    it, so the sentences that follow are the lead, while the sentences before it
+    usually belong to whatever the commenter was replying to. A centred window
+    measurably reached back into the vendor copy above the comment, which is
+    exactly how a vendor's own words would flow into the text the scorer judges.
+    """
+    lowered = text.lower()
+    spans: list[tuple[int, int, str]] = []
+    for phrase in phrases:
+        needle = phrase.lower().strip()
+        if not needle:
+            continue
+        start = lowered.find(needle)
+        while start != -1:
+            spans.append((start, start + len(needle), phrase))
+            start = lowered.find(needle, start + len(needle))
+    spans.sort()
+
+    retval: list[tuple[str, str]] = []
+    covered_to = -1
+    for start, end, phrase in spans:
+        if start < covered_to:
+            continue
+        room = max(0, width - (end - start))
+        lead_in = room // 8
+        left = max(0, start - lead_in)
+        right = min(len(text), end + (room - lead_in))
+        # Trim to whitespace so the passage starts and ends on whole words.
+        if left:
+            space = text.find(" ", left)
+            left = space + 1 if 0 <= space < start else left
+        if right < len(text):
+            space = text.rfind(" ", end, right)
+            right = space if space > end else right
+        passage = text[left:right].strip()
+        if passage:
+            retval.append((phrase, passage))
+            covered_to = right
+        if len(retval) >= limit:
+            break
+    return retval
+
+
 def normalise_url(url: str) -> str:
     """The dedupe id for a result. See the module docstring for what is and is
     not stripped, and why the conservative choice is the safe one."""
@@ -232,6 +333,9 @@ class WebSearchSource:
         timeout: int = 30,
         page_timeout: int = 20,
         user_agent: str = "",
+        self_identification: list[str] | None = None,
+        passage_chars: int = _DEFAULT_PASSAGE_CHARS,
+        max_passages_per_page: int = 5,
     ):
         self.api_key = api_key
         self.queries = queries
@@ -247,7 +351,15 @@ class WebSearchSource:
         self.timeout = timeout
         self.page_timeout = page_timeout
         self.user_agent = user_agent
+        self.self_identification = list(self_identification or [])
+        self.passage_chars = passage_chars
+        self.max_passages_per_page = max_passages_per_page
         self.query_errors: list[tuple[str, str]] = []
+        # Page-level accounting for the comment-level mode, so that "no leads"
+        # and "every page refused us" are distinguishable (issues #135, #31).
+        self.page_errors: list[tuple[str, str]] = []
+        self.pages_fetched = 0
+        self.passages_found = 0
         # Sticky for the run: once Firecrawl says the credits are gone, asking
         # it again on every remaining query only wastes the run's time.
         self._firecrawl_exhausted = False
@@ -386,9 +498,13 @@ class WebSearchSource:
 
     def fetch(self) -> list[Signal]:
         self.query_errors = []
+        self.page_errors = []
+        self.pages_fetched = 0
+        self.passages_found = 0
         self._firecrawl_exhausted = False
         signals: list[Signal] = []
         seen_ids: set[str] = set()
+        pages_attempted = 0
 
         for index, query in enumerate(self.queries):
             if index and self.delay_seconds:
@@ -403,7 +519,38 @@ class WebSearchSource:
                 if signal_id in seen_ids:
                     continue
                 seen_ids.add(signal_id)
-                signals.append(self._to_signal(result, url, signal_id, query))
+                if self.self_identification:
+                    pages_attempted += 1
+                    signals.extend(
+                        self._to_passage_signals(result, url, signal_id, query)
+                    )
+                else:
+                    signals.append(self._to_signal(result, url, signal_id, query))
+
+        # Said on every run of this mode, because "nothing matched" and "nothing
+        # could be read" look identical in a signal count of zero, and the
+        # retired scraper's whole failure mode was the second wearing the
+        # first's clothes.
+        if self.self_identification and pages_attempted:
+            print(
+                f"websearch source: {self.pages_fetched}/{pages_attempted} page(s) read, "
+                f"{self.passages_found} self-identifying passage(s) found",
+                file=sys.stderr,
+            )
+            if self.page_errors:
+                print(
+                    f"websearch source: {len(self.page_errors)} page(s) could not be read "
+                    f"and their passages are missing from this run — "
+                    f"{'; '.join(f'{u}: {why}' for u, why in self.page_errors)}",
+                    file=sys.stderr,
+                )
+            # Every page refusing us is a broken funnel, not a quiet day.
+            if self.pages_fetched == 0:
+                detail = "; ".join(f"{u}: {why}" for u, why in self.page_errors[:3])
+                raise RuntimeError(
+                    f"websearch source: all {pages_attempted} page(s) failed to read — "
+                    f"{detail}"
+                )
 
         if self.queries and len(self.query_errors) == len(self.queries):
             detail = "; ".join(f"{q}: {why}" for q, why in self.query_errors[:3])
@@ -419,6 +566,53 @@ class WebSearchSource:
 
         retval = signals
         return retval
+
+    def _to_passage_signals(
+        self, result: dict, url: str, page_id: str, query: str
+    ) -> list[Signal]:
+        """One Signal per self-identifying passage on this page (issue #138).
+
+        A page that cannot be fetched yields nothing and is recorded in
+        `page_errors`: in this mode the page is not the lead, so there is no
+        half-signal worth emitting from a title and a snippet.
+        """
+        page_text, page_error = self._page_text(url)
+        if not page_text:
+            self.page_errors.append((url, page_error))
+            return []
+        self.pages_fetched += 1
+
+        title = str(result.get("title") or "").strip()
+        found = _passages(
+            page_text,
+            self.self_identification,
+            self.passage_chars,
+            self.max_passages_per_page,
+        )
+        signals: list[Signal] = []
+        for phrase, passage in found:
+            digest = hashlib.sha1(passage.encode("utf-8")).hexdigest()[:12]
+            signals.append(
+                Signal(
+                    # The passage is the lead, so the passage is the text. The
+                    # page is context and stays in meta; see the docstring.
+                    id=f"{page_id}#p={digest}",
+                    text=passage,
+                    url=url,
+                    source=self.label,
+                    meta={
+                        "parent_title": title,
+                        "parent_url": url,
+                        "phrase": phrase,
+                        "query": query,
+                        "backend": str(result.get("backend") or ""),
+                        "page_fetched": True,
+                        "page_error": "",
+                    },
+                )
+            )
+        self.passages_found += len(signals)
+        return signals
 
     def _to_signal(self, result: dict, url: str, signal_id: str, query: str) -> Signal:
         title = str(result.get("title") or "").strip()
@@ -493,6 +687,22 @@ def build(cfg: dict) -> Source:
     if bad:
         raise RuntimeError("websearch source: every entry in 'queries' must be a non-empty string")
 
+    self_identification = cfg.get("self_identification") or []
+    if self_identification:
+        if not isinstance(self_identification, list) or any(
+            not isinstance(p, str) or not p.strip() for p in self_identification
+        ):
+            raise RuntimeError(
+                "websearch source: 'self_identification' must be a list of non-empty strings"
+            )
+        if not cfg.get("fetch_page"):
+            raise RuntimeError(
+                "websearch source: 'self_identification' needs 'fetch_page': true. A phrase "
+                "found in a search snippet is not a comment — snippets run about 150 "
+                "characters, too short to carry a job, a workaround or a budget."
+            )
+        self_identification = [p.strip() for p in self_identification]
+
     retval = WebSearchSource(
         api_key=api_key,
         queries=[q.strip() for q in queries],
@@ -508,5 +718,8 @@ def build(cfg: dict) -> Source:
         timeout=int(cfg.get("timeout", 30)),
         page_timeout=int(cfg.get("page_timeout", 20)),
         user_agent=cfg.get("user_agent", ""),
+        self_identification=self_identification,
+        passage_chars=int(cfg.get("passage_chars", _DEFAULT_PASSAGE_CHARS)),
+        max_passages_per_page=int(cfg.get("max_passages_per_page", 5)),
     )
     return retval
