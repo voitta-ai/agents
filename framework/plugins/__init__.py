@@ -25,6 +25,7 @@ Later additions:
     `signal-cli` binary against an account this deployment owns
   - `rss` source (issue #149) - a feed as a source, so something else can watch
     continuously and we read what it found
+  - `email` destination (issue #148) - one run, one mail, through AgentMail
 
 Why a table rather than eight import statements (issue #39). Importing every
 plugin unconditionally means one plugin's optional third-party dependency can
@@ -74,6 +75,7 @@ _PLUGIN_MODULES: dict[str, tuple[str, ...]] = {
     "approval_destination": ("approval",),
     "command_action": ("command",),
     "digest_destination": ("digest",),
+    "email_destination": ("email",),
     "fanout_destination": ("fanout",),
     "github_org_source": ("github-org",),
     "github_releases_source": ("github-releases",),
