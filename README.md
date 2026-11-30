@@ -745,6 +745,60 @@ launchd plist instead. Deriving the times from the plist's
 `StartCalendarInterval` is worse than it looks — it yields the times a run
 *should* have had, which is not when it ran.
 
+### One signal per comment, not per page
+
+The websearch source normally emits one signal per result page. With
+`self_identification` it emits one per passage *inside* the page that contains
+one of those phrases:
+
+```json
+"source": {
+  "type": "websearch",
+  "backend": "firecrawl",
+  "queries": ["\"I own a\" invoices paperwork"],
+  "fetch_page": true,
+  "self_identification": ["I own a", "I run a", "we are a small"],
+  "passage_chars": 600
+}
+```
+
+This is the comment-level funnel (issue #138). The post-level one was measured
+dead: two search backends each put zero posts at the scoring gate, and a
+1,417-post corpus yielded 2 with real buyer pain, 1,184 of them written by
+vendors. What survived that measurement is the owner who identifies themselves
+in a *comment* under someone else's post, where the post itself is vendor copy.
+
+So the passage is the lead and the page is only context. `Signal.text` is the
+passage; the page's title and URL ride in `meta` as `parent_title` and
+`parent_url`. Scoring the whole page would score the vendor's post instead of
+the owner's comment.
+
+The passage is a character window around the match, weighted after it by about
+seven to one, not a DOM query — this source refuses to depend on a page's markup
+holding still, and a comment container has no stable shape across sites. The
+window is weighted that way because "I own a ..." introduces the problem rather
+than concluding it; centred, it reached back into the vendor copy above the
+comment. A window can still straddle two comments, and a person reads the lead
+either way.
+
+Two matches collapse into one passage only when they read as one person's
+sentence: nothing ends a sentence between them, and they are within
+`same_comment_chars` (200 by default). "I own a bakery and I run a second shop"
+is one lead; a reply ninety characters later, after a full stop, is somebody
+else's. Distance alone is too blunt a test, so passages may overlap — two
+owners talking in one thread are two leads, and the phrase that anchored each
+travels with it.
+
+The id is `<page>#p=<hash of the passage>`, because flat text carries no comment
+permalink. An edited comment is therefore a new signal, which is the right way
+round: re-reading one is cheap and missing one is a lost lead.
+
+Every run of this mode prints how many pages were read and how many passages
+were found, and names every page it could not read. A sweep where every page
+refused raises instead of reporting zero: "nothing matched" and "nothing could
+be read" are opposite facts that an empty signal count hides, and that
+confusion is the whole failure mode of the scraper this replaced.
+
 ### Slack renders mrkdwn, not Markdown
 
 Everything this repo posts to a Slack webhook goes through one function,
