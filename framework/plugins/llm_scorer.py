@@ -36,6 +36,25 @@ Three decisions worth knowing before configuring it:
     each call small and predictable on metered fallbacks.
   - **Temperature defaults to 0.** Scoring wants the same number for the same
     text; creativity is the digest's job.
+  - **`context_meta` adds context without adding to what is judged** (issue
+    #150). It maps `Signal.meta` keys to the labels the model sees:
+
+        "scorer": {
+          "type": "llm",
+          "context_meta": {"parent_title": "The post being replied to"},
+          "prompt": "..."
+        }
+
+    The named values appear above the `---` separator under a line saying they
+    are not the text to score; the text below it is still `Signal.text` alone.
+    That separation is the point. The comment-level funnel (#138, #147) exists
+    because scoring a whole page scores the vendor's post instead of the owner's
+    comment, and folding context into the body would undo it by a slower route.
+    A key a signal does not carry is skipped, each value is capped, and with no
+    key configured or none resolving the prompt is byte-for-byte what it was
+    before this existed. Context spends the same token budget as the rest of the
+    prompt, so `max_chars` and `max_tokens` are worth a thought when adding a
+    long one.
 
 Cost and latency: one model call per new signal, which is fine at the fetch
 sizes and schedules the deployed agents run at (25 signals every few hours) and
@@ -104,6 +123,12 @@ _RETRY_REMINDER = (
     'object and nothing else: {"score": <integer 0-100>, "reasons": [<one or '
     "two short strings>]}."
 )
+
+
+# Per context value. A parent title or URL is short; an unbounded meta value
+# would quietly eat the `max_tokens` budget that the reply needs, and a context
+# line long enough to dominate the prompt is no longer context.
+_MAX_CONTEXT_CHARS = 300
 
 
 class LLMScoreError(ScoreError):
@@ -179,6 +204,7 @@ class LLMScorer:
         ceiling: int = 100,
         repeats: int = 1,
         repeat_above: int = 0,
+        context_meta: dict[str, str] | None = None,
     ):
         self.llm = llm
         self.prompt = prompt
@@ -188,6 +214,7 @@ class LLMScorer:
         self.ceiling = ceiling
         self.repeats = repeats
         self.repeat_above = repeat_above
+        self.context_meta = dict(context_meta or {})
 
     @property
     def model_used(self) -> str | None:
@@ -206,6 +233,39 @@ class LLMScorer:
         """
         return self.llm.model_used
 
+    def _context_block(self, signal: Signal) -> list[str]:
+        """Labelled context lines from `Signal.meta`, or [] for none (issue #150).
+
+        Placed ABOVE the `---` that separates the prompt from the text being
+        scored, and labelled as not-the-text, because the whole point of the
+        comment-level funnel (#138, #147) is that the thing being judged is the
+        comment and not the page it sits on. Concatenating context into the body
+        would score the page again by a slower route.
+
+        A key the signal does not carry is simply absent: sources differ, and a
+        comment with no parent is scored without one rather than refused. When
+        no key resolves, this returns [] and the rendered prompt is byte-for-byte
+        what it was before `context_meta` existed.
+        """
+        if not self.context_meta:
+            return []
+        meta = signal.meta or {}
+        lines = []
+        for key, label in self.context_meta.items():
+            value = str(meta.get(key) or "").strip()
+            if not value:
+                continue
+            if len(value) > _MAX_CONTEXT_CHARS:
+                value = value[:_MAX_CONTEXT_CHARS] + " [truncated]"
+            lines.append(f"{label}: {value}")
+        if not lines:
+            return []
+        retval = [
+            "",
+            "Context, to help you read the text below. This is NOT the text to score:",
+        ] + lines
+        return retval
+
     def _render(self, signal: Signal) -> str:
         title = (signal.meta or {}).get("title")
         body = signal.text.strip()
@@ -214,7 +274,7 @@ class LLMScorer:
         # split, not splitlines()[0]: an empty body (a commit with no message)
         # has no first line, and that must not raise before the model is asked.
         first_line = body.split("\n", 1)[0]
-        parts = [self.prompt, "", "---", ""]
+        parts = [self.prompt] + self._context_block(signal) + ["", "---", ""]
         if title and title != first_line:
             parts.append(f"Title: {title}")
         parts.append(body)
@@ -310,6 +370,17 @@ def build(cfg: dict) -> Scorer:
         raise RuntimeError("llm scorer 'repeats' is a number of passes, so it is at least 1")
     repeat_above = int(cfg.get("repeat_above", 0))
 
+    context_meta = cfg.get("context_meta") or {}
+    if context_meta:
+        if not isinstance(context_meta, dict) or any(
+            not isinstance(k, str) or not isinstance(v, str) or not k.strip() or not v.strip()
+            for k, v in context_meta.items()
+        ):
+            raise RuntimeError(
+                "llm scorer: 'context_meta' maps a Signal.meta key to the label the model "
+                "sees, so both must be non-empty strings"
+            )
+
     retval = LLMScorer(
         llm=llm,
         prompt=prompt,
@@ -319,5 +390,6 @@ def build(cfg: dict) -> Scorer:
         ceiling=int(cfg.get("ceiling", 100)),
         repeats=repeats,
         repeat_above=repeat_above,
+        context_meta=context_meta,
     )
     return retval
