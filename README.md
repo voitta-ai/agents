@@ -1019,6 +1019,52 @@ phone. And it does not take a digest — `digest` picks its transport at
 construction, in Slack's shape, so sending one to Signal is a separate piece of
 work.
 
+### Reddit over OAuth, and why the RSS feeds stopped working
+
+The reddit source has two transports, chosen by `auth` in its config block. With
+`auth` absent or `"none"` it reads the public RSS feeds and needs no credential,
+which is what v1 shipped with. With `auth: "oauth"` it reads the authenticated
+JSON API:
+
+```json
+"source": {
+  "type": "reddit",
+  "auth": "oauth",
+  "client_id_env": "REDDIT_CLIENT_ID",
+  "client_secret_env": "REDDIT_CLIENT_SECRET",
+  "subreddits": ["smallbusiness", "sweatystartup"],
+  "include_rules": true
+}
+```
+
+Why it exists: from 2026-11-17 every `/new.rss` request from one particular
+address returned 404 or 429, and the leads agent failed 77 consecutive runs
+without fetching anything. The two codes shuffled between subreddits that were
+demonstrably live, so **a Reddit status code describes the caller, not the
+subreddit** — never re-derive a subreddit list from them. The same change fixes
+the subreddit-rules fetch, which has 403ed unauthenticated since about 2026-10
+and had been quietly making every draft treat self-promotion as forbidden.
+
+The credential is a Reddit app of type **script**. `client_credentials` is the
+grant for a confidential client and yields app-only access with no user context,
+which is all a public listing needs — so there is no account password and no
+refresh token to store. Self-service app creation closed on 2025-11-11; new
+access goes through Reddit's Data Access Request form.
+
+Two deliberate refusals, both so that a misconfiguration cannot look like a
+quiet day on Reddit:
+
+- **No fallback to RSS.** Missing credentials under `auth: "oauth"` raise at
+  build time rather than reverting to the public feeds, which would turn a
+  credential problem into the very outage this transport escapes.
+- **`searches` is refused**, not ignored, under `auth: "oauth"`.
+
+The signal id is identical across both transports: Reddit's fullname
+(`t3_1abcde`), which its Atom feed already carried in `<id>`. That is
+load-bearing. Keying the JSON path on anything else — the permalink, say — would
+make every post ever seen look new, and the first authenticated run would
+re-send the entire backlog to every destination at once.
+
 ### Secrets live in the environment, never in config
 
 Each destination names the env var holding its credential (`webhook_env`,
@@ -1089,7 +1135,7 @@ That is at-least-once, not durable queueing, and the difference matters during a
 long outage. There is no stored backlog: recovery depends on the *source* still
 returning the same signals on the next fetch. A bounded feed makes that
 time-limited — the reddit source reads the newest `limit_per_feed` entries of a
-rolling `/new.rss`, so items that fall out of that window during a prolonged
+rolling `/new` listing, so items that fall out of that window during a prolonged
 outage are gone regardless of dedupe state. Short outage, nothing lost; multi-day
 outage on a busy feed, assume gaps. Durable undelivered storage would be needed
 for a stronger guarantee, and does not exist today.
