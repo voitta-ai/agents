@@ -74,6 +74,8 @@ destination's job, not the framework's.
 """
 from __future__ import annotations
 
+import re
+
 from framework.interfaces import Destination, ScoredSignal
 from framework.drafter import DraftError, Drafter, build_drafter
 from framework.llm import LLMError
@@ -104,6 +106,39 @@ class _Route:
         self.footer = footer
         self.show_reasons = show_reasons
         self.identity = identity or SlackIdentity()
+
+
+# Slack's own escapes, plus the Markdown construction `framework/slack.py`
+# turns into a link. `](` is broken rather than dropped so the text a human
+# reads still says what the page said.
+_LITERAL = ((" & ", " &amp; "), ("<", "&lt;"), (">", "&gt;"), ("](", "] ("))
+
+# Emphasis markers are removed rather than escaped, because mrkdwn has no escape
+# for them. Left in, a title can echo one of our own labels in our own italics
+# and so appear to be a line this agent wrote.
+_MARKUP = str.maketrans("", "", "_*`")
+
+# Slack auto-links a bare URL whatever the surrounding markup, so a url in
+# source-provided text would be clickable even with every marker escaped. The
+# one link in this message is the one built from `parent_url`.
+_URL_RE = re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]*://\S+")
+
+
+def _literal(value: object) -> str:
+    """Source-provided text, rendered as text and never as markup (issue #151).
+
+    Whitespace is collapsed, because these values sit on a labelled single line
+    and a newline would let one pose as a line of our own. Even flattened, a
+    value can still echo a label inline, which is why the emphasis markers go
+    too: what a reader sees in italics is then only what this agent wrote.
+    """
+    text = " ".join(str(value or "").split())
+    text = _URL_RE.sub("[link removed]", text)
+    text = text.translate(_MARKUP)
+    for mark, replacement in _LITERAL:
+        text = text.replace(mark, replacement)
+    retval = text.strip()
+    return retval
 
 
 class SlackDestination:
@@ -217,10 +252,19 @@ class SlackDestination:
 
         Keyed on meta, never on a source or a platform: any source setting these
         keys gets this rendering, and a signal without `parent_url` is untouched.
+
+        Every value here is quoted from a page somebody else wrote, so it is
+        rendered as literal text rather than as markup. A parent title is a
+        natural place for an attacker to put `[click here](https://elsewhere)`:
+        `framework/slack.py` turns that into a real Slack link, and it would
+        appear under our own "parent post" label, in a message whose whole
+        purpose is to tell an operator where a lead came from. The genuine URL
+        is the only link this renders, and it is built here rather than taken
+        from the text.
         """
         lines = []
-        business = str(meta.get("business") or "").strip()
-        phrase = str(meta.get("phrase") or "").strip()
+        business = _literal(meta.get("business"))
+        phrase = _literal(meta.get("phrase"))
         if business:
             lines.append(f"_The commenter:_ {business}")
         elif phrase:
@@ -228,7 +272,7 @@ class SlackDestination:
             # and it is what a reader checks first: a lead found by "I own a"
             # is a different claim from one found by "we are a small".
             lines.append(f'_The commenter self-identified with_ "{phrase}"')
-        title = str(meta.get("parent_title") or "").strip()
+        title = _literal(meta.get("parent_title"))
         lines.append(
             f"_Comment under someone else's post:_ {title + ' — ' if title else ''}{parent_url}"
         )
