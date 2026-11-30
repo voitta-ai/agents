@@ -62,6 +62,19 @@ Listing the senders to include instead is a list nobody can keep correct -- it
 needs editing whenever the sender adds a notification type, and the failure is
 silent, because the mail simply stops matching.
 
+**`limit` counts messages that match, not messages that exist.** The filters
+are applied while paging rather than to a window of raw mail taken first.
+Taking the newest `limit` messages and filtering afterwards means a burst of
+mail this agent excludes can fill the window and push everything it wants out
+of view — and because each run starts from the newest page again, the eligible
+mail stays invisible for as long as the burst continues rather than arriving
+late. That is precisely the shape this split creates: one agent deliberately
+excludes most of a high-volume sender.
+
+`max_scan` bounds the work, since "page until you find `limit` matches" has no
+natural end on an inbox where nothing matches. Reaching it without filling the
+limit prints a loud line rather than returning a quietly short run.
+
 **Two agents on one inbox need different `agent` names.** Dedupe state is keyed
 per agent, so sharing a name means each marks the other's mail seen and both
 see half their mail, intermittently, depending on which ran last.
@@ -97,6 +110,7 @@ Contract: see docs/PLUGIN-CONTRACT.md.
 from __future__ import annotations
 
 import os
+import sys
 from urllib.parse import quote
 
 import requests
@@ -121,6 +135,8 @@ class AgentMailSource:
         include_trash: bool = False,
         label: str = "agentmail",
         timeout: int = 30,
+        page_size: int = 50,
+        max_scan: int = 0,
     ):
         self.inbox = inbox
         self.limit = limit
@@ -141,6 +157,11 @@ class AgentMailSource:
         self.fetch_body = fetch_body
         self.label = label
         self.timeout = timeout
+        self.page_size = max(1, page_size)
+        # Ten pages' worth by default: enough that an ordinary burst of
+        # excluded mail does not hide an eligible message, bounded so that an
+        # inbox where nothing matches cannot page forever.
+        self.max_scan = max_scan if max_scan > 0 else max(self.limit * 10, 200)
         self._api_key = api_key
 
     @property
@@ -167,11 +188,20 @@ class AgentMailSource:
         return True
 
     def _list_messages(self) -> list[dict]:
-        """Recent messages, following `next_page_token` up to `limit`."""
+        """Up to `limit` messages that match the filters, paging until found.
+
+        Filtering happens HERE, inside the paging loop, and not in `fetch()`
+        afterwards. See the module docstring: filtering a window of raw mail
+        taken from the newest page lets excluded mail crowd out everything this
+        agent wants, permanently rather than temporarily.
+        """
         messages: list[dict] = []
+        scanned = 0
         page_token = ""
-        while len(messages) < self.limit:
-            params: dict[str, str] = {"limit": str(self.limit - len(messages))}
+        while len(messages) < self.limit and scanned < self.max_scan:
+            params: dict[str, str] = {
+                "limit": str(min(self.page_size, self.max_scan - scanned))
+            }
             if self.include_trash:
                 params["include_trash"] = "true"
             if page_token:
@@ -195,10 +225,31 @@ class AgentMailSource:
                     f"{sorted(payload) if isinstance(payload, dict) else 'n/a'}"
                 )
             page = payload["messages"]
-            messages.extend(page)
+            scanned += len(page)
+            for message in page:
+                if not isinstance(message, dict):
+                    continue
+                sender = str(message.get("from") or "")
+                subject = str(message.get("subject") or "")
+                if not self._matches(sender, subject):
+                    continue
+                messages.append(message)
+                if len(messages) >= self.limit:
+                    break
             page_token = payload.get("next_page_token") or ""
             if not page_token or not page:
                 break
+
+        # Loud, because the alternative is a short run that looks like a quiet
+        # inbox -- the failure this source keeps being hardened against.
+        if len(messages) < self.limit and scanned >= self.max_scan and page_token:
+            print(
+                f"agentmail source: stopped after scanning {scanned} message(s) in "
+                f"{self.inbox} with {len(messages)} match(es), and more remain. Mail this "
+                f"agent wants may be older than that window: raise 'max_scan', or narrow "
+                f"the filters.",
+                file=sys.stderr,
+            )
         retval = messages[: self.limit]
         return retval
 
@@ -223,9 +274,8 @@ class AgentMailSource:
                 continue
             subject = msg.get("subject", "") or ""
             sender = msg.get("from", "") or ""
-            if not self._matches(sender, subject):
-                continue
-
+            # No _matches() here: _list_messages has already applied it, while
+            # paging, so that excluded mail cannot consume the window.
             body = msg.get("preview", "") or ""
             if self.fetch_body:
                 body = self._body_for(str(message_id)) or body
@@ -250,6 +300,32 @@ class AgentMailSource:
         return retval
 
 
+def _filter_list(cfg: dict, key: str) -> list[str]:
+    """One filter list from config, validated.
+
+    Unchecked, two ordinary-looking configurations silently drop mail. A bare
+    string is iterable, so `"someone@example.test"` becomes a list of single
+    characters and the entry `"@"` then excludes every sender with an address.
+    A blank entry is worse: the empty string is a substring of everything, so
+    one stray `""` matches every message. Both start cleanly and present as a
+    quiet inbox, which is the failure mode this plugin is repeatedly hardened
+    against, so both are refused by name instead.
+    """
+    value = cfg.get(key)
+    if value is None:
+        return []
+    if not isinstance(value, list) or any(
+        not isinstance(item, str) or not item.strip() for item in value
+    ):
+        raise RuntimeError(
+            f"agentmail source: '{key}' must be a list of non-empty strings. A bare "
+            "string would be matched character by character, and a blank entry matches "
+            "every message."
+        )
+    retval = [item.strip() for item in value]
+    return retval
+
+
 @register_source("agentmail")
 def build(cfg: dict) -> Source:
     inbox = cfg.get("inbox") or os.environ.get("AGENTMAIL_EMAIL")
@@ -265,13 +341,15 @@ def build(cfg: dict) -> Source:
         inbox=inbox,
         api_key=api_key,
         limit=int(cfg.get("limit", 50)),
-        from_contains=cfg.get("from_contains"),
-        subject_contains=cfg.get("subject_contains"),
-        from_excludes=cfg.get("from_excludes"),
-        subject_excludes=cfg.get("subject_excludes"),
+        from_contains=_filter_list(cfg, "from_contains"),
+        subject_contains=_filter_list(cfg, "subject_contains"),
+        from_excludes=_filter_list(cfg, "from_excludes"),
+        subject_excludes=_filter_list(cfg, "subject_excludes"),
         fetch_body=bool(cfg.get("fetch_body", True)),
         include_trash=bool(cfg.get("include_trash", False)),
         label=cfg.get("label", "agentmail"),
         timeout=int(cfg.get("timeout", 30)),
+        page_size=int(cfg.get("page_size", 50)),
+        max_scan=int(cfg.get("max_scan", 0)),
     )
     return retval
