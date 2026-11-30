@@ -37,7 +37,22 @@ than mail that errors precisely because the dedupe state has already moved on.
 
 The send carries an `Idempotency-Key` derived from the signal ids in the batch,
 so a retry after a timeout that the server actually accepted does not deliver
-the same mail twice.
+the same mail twice. **A 409 is therefore success, not failure.** AgentMail
+answers 409 when that key has already been accepted with a different payload,
+which is exactly what the retry of an ambiguous send looks like: the runner
+never marked those signals seen, so the next run re-scored them, and a score or
+a reason moved. Treating it as an error would wedge the agent permanently --
+every subsequent run rebuilding the same batch, re-deriving the same key, and
+failing on it again -- while the mail the operator is waiting for has in fact
+been delivered.
+
+What that leaves is the framework's documented at-least-once guarantee, not a
+stronger one. If a *new* signal joins the batch before the retry, the key
+changes with the membership, and the signals already delivered go out a second
+time inside the new digest. Closing that needs a durable record of the pending
+delivery, which destinations have no state of their own to hold; the README's
+"at-least-once, not durable queueing" section is the same property seen from
+the runner's side.
 
 Contract: see docs/PLUGIN-CONTRACT.md.
 """
@@ -45,6 +60,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import sys
 
 import requests
 
@@ -53,6 +69,8 @@ from framework.registry import register_destination
 
 _API_BASE = "https://api.agentmail.to/v0"
 _LABEL = "email destination"
+# AgentMail's reply when this idempotency key has already been accepted.
+_ALREADY_ACCEPTED = 409
 
 
 class EmailDestination:
@@ -156,7 +174,17 @@ class EmailDestination:
             json=payload,
             timeout=self.timeout,
         )
-        if not resp.ok:
+        if resp.status_code == _ALREADY_ACCEPTED:
+            # Delivered under this key by an earlier attempt whose reply we
+            # never saw. See the module docstring: raising here would wedge the
+            # agent on a batch that has already arrived.
+            print(
+                f"{_LABEL}: this batch was already accepted under its idempotency key, "
+                f"so an earlier send reached the inbox and this one did not repeat it. "
+                f"Treating {len(self._buffered)} signal(s) as delivered.",
+                file=sys.stderr,
+            )
+        elif not resp.ok:
             # The body carries AgentMail's own `name`/`message`, which says
             # whether this was a rejected recipient, a bad inbox or a bad key.
             # Truncated because an HTML error page would otherwise fill the log.
