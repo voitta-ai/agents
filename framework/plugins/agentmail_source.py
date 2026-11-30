@@ -66,6 +66,22 @@ silent, because the mail simply stops matching.
 per agent, so sharing a name means each marks the other's mail seen and both
 see half their mail, intermittently, depending on which ran last.
 
+**The two configs are coupled, and nothing enforces it.** One agent's includes
+and the other's excludes describe the same partition from opposite sides, so a
+sender added to one must be added to the other in the same change. Miss it and
+that sender's mail appears in both agents' output -- scored twice, delivered
+twice, and marked seen by each of them independently. A list of senders that
+was never verified complete is the usual way this happens: the split looks
+right until the sender adds a notification type nobody listed.
+
+**Exclude the senders that carry credentials, even when something upstream
+already drops them.** Sign-in codes, password resets and verification links
+have no business reaching a scorer, a model, a digest or a channel, and an
+upstream mail filter is editable by someone who will not be thinking about this
+agent when they edit it. An exclude here costs one config line and fails safe;
+relying on the forwarding rule fails open, silently, at the moment someone
+widens it.
+
 ## Pagination
 
 The listing is paged: a response carries `next_page_token` when more messages
