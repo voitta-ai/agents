@@ -755,7 +755,26 @@ documented behaviours, and an ordinary blog or forum feed works the same way.
 
 **Treat an Alerts feed URL as a credential.** Anyone holding it reads that
 alert. It belongs in the workspace config, which is private, and never in this
-repo.
+repo — and never in a log either, which is why nothing this source prints names
+a feed by its URL. Feeds are named by their configured `label`, or by position
+when there is none, in stderr, in `meta.feed` and in config errors alike. A
+request failure is reported by its exception type rather than its message,
+because `requests` puts the URL in the message.
+
+```json
+"feeds": [
+  {"url": "https://www.google.com/alerts/feeds/<alert-id>/<feed-id>", "label": "invoices"},
+  "https://forum.example/feed.xml"
+]
+```
+
+**Dedupe is namespaced per feed.** An RSS `guid` is unique only inside its own
+feed — `<guid>123</guid>` is legal in two unrelated publishers — while the
+runner's seen store is shared across the agent, so an ordinary feed's signal id
+is its guid behind a stable key derived from the feed URL. Google Alerts entries
+are the deliberate exception and stay unprefixed, so that two *different* alerts
+matching one page collapse to a single lead. Changing a feed's URL re-delivers
+its current entries once; renaming its label does not.
 
 Two things about Alerts feeds that are easy to get wrong, both handled:
 
