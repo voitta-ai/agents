@@ -743,6 +743,14 @@ than concluding it; centred, it reached back into the vendor copy above the
 comment. A window can still straddle two comments, and a person reads the lead
 either way.
 
+Two matches collapse into one passage only when they read as one person's
+sentence: nothing ends a sentence between them, and they are within
+`same_comment_chars` (200 by default). "I own a bakery and I run a second shop"
+is one lead; a reply ninety characters later, after a full stop, is somebody
+else's. Distance alone is too blunt a test, so passages may overlap — two
+owners talking in one thread are two leads, and the phrase that anchored each
+travels with it.
+
 The id is `<page>#p=<hash of the passage>`, because flat text carries no comment
 permalink. An edited comment is therefore a new signal, which is the right way
 round: re-reading one is cheap and missing one is a lost lead.

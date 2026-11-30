@@ -160,6 +160,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import sys
 import time
 from html.parser import HTMLParser
@@ -202,6 +203,16 @@ _TRACKING_PARAMS = frozenset(
 # rarely swallows the next comment whole. Measured against nothing: it is a
 # starting value to tune once a real sweep has been read.
 _DEFAULT_PASSAGE_CHARS = 600
+
+# How close two matches must be to count as one person speaking. About a
+# sentence or two: "I own a bakery and I run a second shop downtown" is one
+# lead, while a reply three hundred characters later is somebody else.
+_DEFAULT_SAME_COMMENT_CHARS = 200
+
+# A sentence ending between two matches means two speakers, near enough. Kept
+# deliberately crude: anything cleverer would be parsing prose, and the cost of
+# a wrong split is one extra lead for a person to read rather than a lost one.
+_SENTENCE_END = re.compile(r"[.!?]")
 
 # Elements whose contents are code or styling, never prose.
 _SKIP_TAGS = frozenset({"script", "style", "noscript", "template", "svg"})
@@ -248,13 +259,28 @@ def _visible_text(html: str) -> str:
     return retval
 
 
-def _passages(text: str, phrases: list[str], width: int, limit: int) -> list[tuple[str, str]]:
+def _passages(
+    text: str, phrases: list[str], width: int, limit: int, same_comment: int
+) -> list[tuple[str, str]]:
     """(phrase, passage) for each self-identifying phrase found in `text`.
 
     A passage is `width` characters of context around the match, trimmed to
     whitespace at both ends so a lead does not begin or end mid-word.
-    Overlapping matches collapse into the first passage that covers them: two
-    phrases in one sentence are one comment, not two leads.
+
+    Two matches collapse into one passage only when nothing ends a sentence
+    between them AND they are within `same_comment` characters -- that is, when
+    they read as one person's sentence, as in "I own a bakery and I run a second
+    shop". The sentence test is the load-bearing half: distance alone is too
+    blunt, because two short comments by different people can sit ninety
+    characters apart while one person's clause runs twenty. They do NOT collapse
+    merely because the second falls inside the first's window.
+    That was the original rule and it suppressed real leads: the window runs
+    hundreds of characters past its match, so a vendor's post or an earlier
+    commenter using a configured phrase would swallow the next commenter
+    entirely, and that next commenter is exactly who this mode exists to find.
+    Passages may therefore overlap. Two owners talking in the same thread are
+    two leads even when their words sit close together, and the phrase that
+    anchored each one travels with it so a reader can tell them apart.
 
     The window is weighted *after* the match rather than centred on it, by about
     seven to one. "I own a ..." introduces the problem rather than concluding
@@ -276,9 +302,13 @@ def _passages(text: str, phrases: list[str], width: int, limit: int) -> list[tup
     spans.sort()
 
     retval: list[tuple[str, str]] = []
-    covered_to = -1
+    last_start: int | None = None
     for start, end, phrase in spans:
-        if start < covered_to:
+        if (
+            last_start is not None
+            and start - last_start < same_comment
+            and not _SENTENCE_END.search(text[last_start:start])
+        ):
             continue
         room = max(0, width - (end - start))
         lead_in = room // 8
@@ -294,7 +324,7 @@ def _passages(text: str, phrases: list[str], width: int, limit: int) -> list[tup
         passage = text[left:right].strip()
         if passage:
             retval.append((phrase, passage))
-            covered_to = right
+            last_start = start
         if len(retval) >= limit:
             break
     return retval
@@ -336,6 +366,7 @@ class WebSearchSource:
         self_identification: list[str] | None = None,
         passage_chars: int = _DEFAULT_PASSAGE_CHARS,
         max_passages_per_page: int = 5,
+        same_comment_chars: int = _DEFAULT_SAME_COMMENT_CHARS,
     ):
         self.api_key = api_key
         self.queries = queries
@@ -354,6 +385,7 @@ class WebSearchSource:
         self.self_identification = list(self_identification or [])
         self.passage_chars = passage_chars
         self.max_passages_per_page = max_passages_per_page
+        self.same_comment_chars = same_comment_chars
         self.query_errors: list[tuple[str, str]] = []
         # Page-level accounting for the comment-level mode, so that "no leads"
         # and "every page refused us" are distinguishable (issues #135, #31).
@@ -588,6 +620,7 @@ class WebSearchSource:
             self.self_identification,
             self.passage_chars,
             self.max_passages_per_page,
+            self.same_comment_chars,
         )
         signals: list[Signal] = []
         for phrase, passage in found:
@@ -721,5 +754,8 @@ def build(cfg: dict) -> Source:
         self_identification=self_identification,
         passage_chars=int(cfg.get("passage_chars", _DEFAULT_PASSAGE_CHARS)),
         max_passages_per_page=int(cfg.get("max_passages_per_page", 5)),
+        same_comment_chars=int(
+            cfg.get("same_comment_chars", _DEFAULT_SAME_COMMENT_CHARS)
+        ),
     )
     return retval
