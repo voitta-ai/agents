@@ -290,10 +290,29 @@ class RedditSource:
         except ValueError as exc:
             self.feed_errors.append((url, f"reply was not JSON: {exc}"))
             return []
-        children = ((payload or {}).get("data") or {}).get("children") or []
+
+        # A 2xx carrying something that is not a listing is a failed feed, not
+        # an empty one. Without this, `{}` reads as "no new posts" and counts
+        # toward a healthy run -- so every feed could answer that way and the
+        # all-failed raise would never fire. A JSON array, meanwhile, used to
+        # raise AttributeError straight out of fetch(), losing the posts other
+        # feeds had already returned.
+        data = payload.get("data") if isinstance(payload, dict) else None
+        children = data.get("children") if isinstance(data, dict) else None
+        if not isinstance(children, list):
+            self.feed_errors.append(
+                (url, "reply was not a listing (no 'data.children' list)")
+            )
+            return []
+
         entries = []
+        malformed = 0
         for child in children[: self.limit_per_feed]:
-            post = (child or {}).get("data") or {}
+            post = child.get("data") if isinstance(child, dict) else None
+            if not isinstance(post, dict):
+                # One bad row must not lose the good rows beside it.
+                malformed += 1
+                continue
             permalink = str(post.get("permalink") or "")
             entries.append(
                 {
@@ -317,6 +336,12 @@ class RedditSource:
                     ),
                     "published": _iso(post.get("created_utc")),
                 }
+            )
+        if malformed:
+            print(
+                f"reddit source: r/{subreddit} returned {malformed} unreadable "
+                f"entry/entries, which are missing from this run",
+                file=sys.stderr,
             )
         retval = entries
         return retval
