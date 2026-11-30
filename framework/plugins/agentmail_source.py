@@ -48,6 +48,24 @@ Nothing here guesses that a quiet inbox means trashed mail; an operator seeing
 an unexpectedly empty inbox checks the label and sets the key. Trashed messages
 keep their labels in `meta.labels`, so a scorer can still tell them apart.
 
+## Splitting one inbox between two agents
+
+`from_contains` / `subject_contains` include; `from_excludes` /
+`subject_excludes` exclude, and excludes win (issue #156). That precedence is
+what makes the real case expressible in one config: one agent takes two named
+senders, another takes everything else from the same domain.
+
+    "from_contains": ["notifications.example"],
+    "from_excludes": ["dm-reply@notifications.example"]
+
+Listing the senders to include instead is a list nobody can keep correct -- it
+needs editing whenever the sender adds a notification type, and the failure is
+silent, because the mail simply stops matching.
+
+**Two agents on one inbox need different `agent` names.** Dedupe state is keyed
+per agent, so sharing a name means each marks the other's mail seen and both
+see half their mail, intermittently, depending on which ran last.
+
 ## Pagination
 
 The listing is paged: a response carries `next_page_token` when more messages
@@ -81,6 +99,8 @@ class AgentMailSource:
         limit: int = 50,
         from_contains: list[str] | None = None,
         subject_contains: list[str] | None = None,
+        from_excludes: list[str] | None = None,
+        subject_excludes: list[str] | None = None,
         fetch_body: bool = True,
         include_trash: bool = False,
         label: str = "agentmail",
@@ -93,6 +113,15 @@ class AgentMailSource:
         # cares about. Empty filters accept everything.
         self.from_contains = [s.lower() for s in (from_contains or [])]
         self.subject_contains = [s.lower() for s in (subject_contains or [])]
+        # Excludes exist because the includes cannot say "this domain except
+        # these two senders", which is how a shared inbox actually gets split:
+        # one agent owns a narrow slice, another owns the rest (issue #156).
+        # Writing out the senders to include instead is a list nobody can keep
+        # correct -- it needs editing whenever the sender adds a notification
+        # type, and the failure is silent, because the mail simply stops
+        # matching.
+        self.from_excludes = [s.lower() for s in (from_excludes or [])]
+        self.subject_excludes = [s.lower() for s in (subject_excludes or [])]
         self.fetch_body = fetch_body
         self.label = label
         self.timeout = timeout
@@ -104,10 +133,20 @@ class AgentMailSource:
         return retval
 
     def _matches(self, sender: str, subject: str) -> bool:
+        """Whether this message is for this agent. Excludes win over includes.
+
+        Exclude-last is the only precedence that makes the live case
+        expressible in one config -- everything from a domain except two of its
+        senders -- and so it is the only one worth having.
+        """
         sender_l, subject_l = sender.lower(), subject.lower()
         if self.from_contains and not any(f in sender_l for f in self.from_contains):
             return False
         if self.subject_contains and not any(s in subject_l for s in self.subject_contains):
+            return False
+        if any(f in sender_l for f in self.from_excludes):
+            return False
+        if any(s in subject_l for s in self.subject_excludes):
             return False
         return True
 
@@ -212,6 +251,8 @@ def build(cfg: dict) -> Source:
         limit=int(cfg.get("limit", 50)),
         from_contains=cfg.get("from_contains"),
         subject_contains=cfg.get("subject_contains"),
+        from_excludes=cfg.get("from_excludes"),
+        subject_excludes=cfg.get("subject_excludes"),
         fetch_body=bool(cfg.get("fetch_body", True)),
         include_trash=bool(cfg.get("include_trash", False)),
         label=cfg.get("label", "agentmail"),
