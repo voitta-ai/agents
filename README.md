@@ -745,6 +745,45 @@ launchd plist instead. Deriving the times from the plist's
 `StartCalendarInterval` is worse than it looks — it yields the times a run
 *should* have had, which is not when it ran.
 
+### A route can select its source, and decline to draft
+
+A Slack route takes every signal that clears its `min_score`. With `sources` it
+takes only the named ones, and with `draft: false` it posts them without a
+drafted reply:
+
+```json
+"routes": [
+  {"min_score": 60, "channel_id": "...", "sources": ["that-source"], "draft": false},
+  {"min_score": 60, "channel_id": "..."}
+]
+```
+
+The name matched is the `multi` source's child name — `meta.multi_child`, set
+alongside the id prefix — falling back to the signal's own `source` when there
+is no child. That is the only stable handle on which child a signal came from.
+
+`draft: false` exists for a reason that is not a preference. A source's terms
+may require that anything posted be the member's own words, written by no bot
+or AI agent, supervised or not. Where that is true, a lead from that source
+must carry no drafted reply, and before this the drafter was a property of the
+whole destination — so one agent reading several sources could not honour it
+without splitting into two agents.
+
+Two consequences worth knowing:
+
+- **The restrictive decision wins.** If several routes would take a signal and
+  any of them sets `draft: false`, it is not drafted, even though only the
+  first route posts it. A rule of that kind must not depend on the order routes
+  happen to be listed in.
+- **A selector that matches nothing is reported** at the end of every run,
+  naming the sources it looked for. This destination never sees the source's
+  config, so a child name is only a string here and a typo cannot be caught at
+  startup — unreported, it would route one child's leads nowhere and say
+  nothing, which is the failure mode this repo keeps paying for.
+
+A route without `sources` takes everything, and drafting stays on by default,
+so an existing config behaves exactly as it did.
+
 ### One signal per comment, not per page
 
 The websearch source normally emits one signal per result page. With

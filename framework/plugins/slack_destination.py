@@ -75,6 +75,7 @@ destination's job, not the framework's.
 from __future__ import annotations
 
 import re
+import sys
 
 from framework.interfaces import Destination, ScoredSignal
 from framework.drafter import DraftError, Drafter, build_drafter
@@ -99,6 +100,8 @@ class _Route:
         footer: str = "",
         show_reasons: bool = True,
         identity: SlackIdentity | None = None,
+        sources: tuple[str, ...] = (),
+        draft: bool = True,
     ):
         self.transport = transport
         self.min_score = min_score
@@ -106,6 +109,32 @@ class _Route:
         self.footer = footer
         self.show_reasons = show_reasons
         self.identity = identity or SlackIdentity()
+        # Empty means "any source", which is what every route did before this
+        # existed and what every route without the key still does.
+        self.sources = sources
+        self.draft = draft
+        # Counted so that a selector naming a source that never appears can be
+        # reported at the end of the run. See `SlackDestination.flush`.
+        self.selected = 0
+
+    def takes(self, scored: ScoredSignal) -> bool:
+        """Whether this route accepts the signal, by score and by source.
+
+        The source is the multi source's child name when there is one
+        (`meta.multi_child`, set by `multi_source._prefixed` alongside the id
+        prefix), and otherwise the signal's own `source`. Matching the child
+        name is the point: one agent reading several children needs to treat
+        them differently, and the child name is the only stable handle on
+        which child a signal came from.
+        """
+        if scored.score < self.min_score:
+            return False
+        if not self.sources:
+            return True
+        meta = scored.signal.meta if isinstance(scored.signal.meta, dict) else {}
+        name = str(meta.get("multi_child") or scored.signal.source or "")
+        retval = name in self.sources
+        return retval
 
 
 # Slack's own escapes, plus the Markdown construction `framework/slack.py`
@@ -196,7 +225,7 @@ class SlackDestination:
             # skimming a channel cannot tell which sentences to trust as
             # quotation and which to read as judgement.
             text += "\n\n" + "\n".join(f"• _{reason}_" for reason in scored.reasons)
-        if self._drafter is not None and not compact:
+        if self._drafter is not None and not compact and self._drafts(scored):
             text += "\n\n" + self._draft_block(scored)
         return text
 
@@ -230,11 +259,32 @@ class SlackDestination:
             identity=route.identity,
         )
 
+    def _matching(self, scored: ScoredSignal) -> list[_Route]:
+        """Every route that would take this signal, in config order."""
+        retval = [route for route in self._routes if route.takes(scored)]
+        return retval
+
     def _route_for(self, scored: ScoredSignal) -> _Route | None:
-        for route in self._routes:
-            if scored.score >= route.min_score:
-                return route
-        return None
+        """The route that posts this signal: the first one that takes it."""
+        matching = self._matching(scored)
+        if not matching:
+            return None
+        retval = matching[0]
+        return retval
+
+    def _drafts(self, scored: ScoredSignal) -> bool:
+        """Whether this signal may carry a draft.
+
+        The restrictive decision wins: if ANY route that would take this signal
+        forbids drafting, it is not drafted, even though only the first route
+        posts it. A source may be barred from carrying AI-written text for
+        reasons that have nothing to do with us -- BiggerPockets' terms require
+        that posts and replies be the member's own, bot or AI agent, supervised
+        or not -- and a rule like that cannot be allowed to depend on the order
+        routes happen to be listed in.
+        """
+        retval = all(route.draft for route in self._matching(scored))
+        return retval
 
     def _comment_context(self, meta: dict, parent_url: str) -> str:
         """The lines that make a comment-level lead readable (issue #151).
@@ -308,6 +358,7 @@ class SlackDestination:
         route = self._route_for(scored)
         if route is None:
             return
+        route.selected += 1
         if self._mode == "stream":
             self._post(route, self._format(route, scored))
             return
@@ -316,7 +367,24 @@ class SlackDestination:
         )
 
     def flush(self) -> None:
-        """Emit one message per route in batch mode. No-op when streaming."""
+        """Emit one message per route in batch mode, and report dead selectors.
+
+        The report runs in both modes, which is why it sits before the batch
+        check. A route whose `sources` names something that never arrives takes
+        nothing all run and says nothing about it, and this destination cannot
+        catch that at startup: it never sees the source's config, so a child
+        name is just a string here. Unreported, a typo silently routes one
+        child's leads nowhere -- the failure this repo keeps paying for, and
+        the reason #135 and #31 exist.
+        """
+        for route in self._routes:
+            if route.sources and not route.selected:
+                print(
+                    f"slack destination: route for source(s) "
+                    f"{', '.join(sorted(route.sources))} took no signal this run. "
+                    f"If that name is a typo, that source's signals went nowhere.",
+                    file=sys.stderr,
+                )
         if self._mode != "batch":
             return
         for route in self._routes:
@@ -392,8 +460,42 @@ def _build_route(
         footer=_footer(cfg, label, footer),
         show_reasons=_show_reasons(cfg, label, show_reasons),
         identity=identity_from_config(cfg, f"slack destination: {label}", identity),
+        sources=_sources(cfg, label),
+        draft=_draft(cfg, label),
     )
     return retval
+
+
+def _sources(cfg: dict, label: str) -> tuple[str, ...]:
+    """`sources` for this route: the child names it takes, or () for any."""
+    value = cfg.get("sources")
+    if value is None:
+        return ()
+    if not isinstance(value, list) or any(
+        not isinstance(item, str) or not item.strip() for item in value
+    ):
+        raise ValueError(
+            f"slack destination: {label} 'sources' must be a list of non-empty "
+            f"source names, got {value!r}"
+        )
+    retval = tuple(item.strip() for item in value)
+    return retval
+
+
+def _draft(cfg: dict, label: str) -> bool:
+    """`draft` for this route. Only a real boolean, as with `show_reasons`.
+
+    A string "false" would otherwise be truthy and draft exactly the signals an
+    operator had just told it not to -- which, where the reason for not
+    drafting is somebody's terms of use, is the one kind of typo that publishes
+    the breach instead of merely logging it.
+    """
+    value = cfg.get("draft", True)
+    if not isinstance(value, bool):
+        raise ValueError(
+            f"slack destination: {label} 'draft' must be true or false, got {value!r}"
+        )
+    return value
 
 
 _DRAFT_RESERVED = frozenset({"grounding", "max_grounding_chars", "prompt", "fields", "system",
