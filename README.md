@@ -1215,6 +1215,45 @@ load-bearing. Keying the JSON path on anything else — the permalink, say — w
 make every post ever seen look new, and the first authenticated run would
 re-send the entire backlog to every destination at once.
 
+### BiggerPockets forums through the official MCP
+
+The `biggerpockets` source (issue #162) reads new forum topics through
+BiggerPockets' own MCP server rather than its pages. Its terms forbid
+scraping, and the MCP is the sanctioned route. The terms also forbid any bot
+or AI from posting, replying or messaging, so the source only reads. It can
+call only `list_forum_topics` and `get_forum_topic_thread`, and a job must
+not draft replies for its signals (see #161).
+
+    "source": {
+      "type": "biggerpockets",
+      "forums": [80, 899, 52],
+      "token_file": "~/.config/voitta-agents/biggerpockets-oauth.json",
+      "first_run_hours": 48,
+      "max_items": 30
+    }
+
+Authorize once, interactively. This registers an OAuth client, opens one
+browser consent, and writes `token_file` at mode 0600:
+
+    python -m framework.plugins.biggerpockets_source login --token-file ~/.config/voitta-agents/biggerpockets-oauth.json
+
+**`newest` means last reply.** The MCP's `sort=newest` orders topics by
+their latest reply, so a month-old thread with a fresh reply comes first. The
+source therefore keeps a `created_at` mark in `<state_dir>/biggerpockets.json`
+and advances it only after a delivered run. It stops paging once replies fall
+below the mark, and it fetches a thread's opening post only for a topic
+created after the mark.
+
+`max_items` caps signals per run and prints a line when it fires. When the
+cap fires, the oldest topics go first and the rest arrive next run.
+
+**The one credential that is a file.** Access tokens last two hours and every
+refresh issues a new refresh token, so the credential has to be writable, and
+the environment cannot hold it. `token_file` is the exception to the rule
+below. Keep it outside the workspace `state/` directory (the source refuses
+that) and outside any git checkout. Cloudflare answers default HTTP client
+User-Agents with 403 `error code: 1010`, so the source sends its own.
+
 ### Secrets live in the environment, never in config
 
 Each destination names the env var holding its credential (`webhook_env`,

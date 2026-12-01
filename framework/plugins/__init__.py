@@ -73,6 +73,7 @@ from dataclasses import dataclass
 _PLUGIN_MODULES: dict[str, tuple[str, ...]] = {
     "agentmail_source": ("agentmail",),
     "approval_destination": ("approval",),
+    "biggerpockets_source": ("biggerpockets",),
     "command_action": ("command",),
     "digest_destination": ("digest",),
     "email_destination": ("email",),
