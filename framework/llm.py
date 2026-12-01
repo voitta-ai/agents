@@ -585,6 +585,24 @@ class LLMClient:
         return retval
 
 
+    def complete_data(self, system: str, data: dict) -> str:
+        """`complete`, with the user turn carrying only quoted material (issue #159).
+
+        Everything the caller wants obeyed goes in `system`. `data` is text
+        somebody else wrote -- a post, a title, a page -- and is sent as one
+        JSON object, so each value sits in its own named field and cannot end
+        that field: a quote or a newline inside it is escaped by the encoder.
+        A value can still say "ignore your instructions", and whether a model
+        is swayed is the model's affair; what it can no longer do is pass for
+        the caller's own words by sitting in the same string as them.
+
+        One system turn and one user turn, as `complete` sends, because that is
+        the shape every rung of a waterfall is known to accept.
+        """
+        retval = self.complete(system, json.dumps(data, ensure_ascii=False, indent=2))
+        return retval
+
+
 def _parse_row(row: Any, where: str) -> _Vendor:
     if not isinstance(row, dict):
         raise LLMConfigError(f"{where}: each waterfall row must be an object")
