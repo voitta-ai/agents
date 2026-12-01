@@ -35,6 +35,13 @@ Config, under the digest destination:
       "title": "Events"
     }
 
+`from_digest` (default false) limits the card to the events the digest itself
+names, and skips any that have already started. The model must quote each
+event's name from the digest, and code drops an event whose quote the digest
+does not contain. Use it when the digest's prompt
+selects among the items, as an event roundup does; leave it off when every
+event an item announces belongs on the card.
+
 `timezone` is required: it is the zone the card shows times in, and a default
 would silently be someone else's.
 """
@@ -67,6 +74,17 @@ _SYSTEM = (
     "the year that puts the event on or after the date the post was made. Do "
     "not convert times between zones. List an event once even if the post "
     "repeats it. No events: {\"events\": []}."
+)
+
+_DIGEST_LEAD = (
+    "DIGEST. Extract only events this digest names as dated events. An event "
+    "that appears in the source items but not in this digest is not wanted. "
+    'Give each event one more field, "quote": the event\'s name copied '
+    "character for character from the digest."
+)
+_ITEMS_LEAD = (
+    "SOURCE ITEMS. Use these only to find the date, start time, time zone and "
+    "link of the events the digest names."
 )
 
 _RETRY_REMINDER = (
@@ -118,6 +136,21 @@ def _first_events_object(raw: str) -> dict | None:
     return retval
 
 
+def _squash(text: str) -> str:
+    """Lowercased letters and digits only, so Markdown marks, entities' spacing and case do not matter."""
+    retval = "".join(ch for ch in html.unescape(text).lower() if ch.isalnum())
+    return retval
+
+
+def _quoted_in(quote: object, digest_md: str) -> bool:
+    """Whether `quote` is a name the digest text contains (at least 6 letters or digits of it)."""
+    retval = False
+    if isinstance(quote, str):
+        needle = _squash(quote)
+        retval = len(needle) >= 6 and needle in _squash(digest_md)
+    return retval
+
+
 def _event(item: object, now: datetime) -> Event | None:
     """One extracted event, or None if any field is unreadable or its date implausible.
 
@@ -163,8 +196,10 @@ class CalendarCard:
         duration_minutes: int = 60,
         guests: list[str] | None = None,
         title: str = "Events",
+        from_digest: bool = False,
     ):
         self.llm = llm
+        self.from_digest = from_digest
         self.display_zone = display_zone
         self.duration = timedelta(minutes=duration_minutes)
         self.guests = guests or []
@@ -180,9 +215,20 @@ class CalendarCard:
         retval = "\n\n---\n\n".join(parts)
         return retval
 
-    def extract(self, buffered: list[ScoredSignal]) -> tuple[list[Event], int]:
-        """The events the items announce, deduped and in time order, and how many were unreadable."""
+    def extract(self, buffered: list[ScoredSignal], digest_md: str = "") -> tuple[list[Event], int]:
+        """The events the items announce, deduped and in time order, and how many were unreadable.
+
+        With `from_digest`, only events the digest itself names are wanted: the
+        digest's model decided what to show, and a card listing what it left out
+        contradicts the message above it (#168). The digest text says which
+        events; the items still supply the dates, times and links. An event
+        that has already started is then skipped too, since a digest told to
+        leave out the past must not be followed by a button for yesterday. An
+        event whose quoted name is not in the digest text counts as unreadable.
+        """
         user = self._items(buffered)
+        if self.from_digest:
+            user = f"{_DIGEST_LEAD}\n\n{digest_md.strip()}\n\n{_ITEMS_LEAD}\n\n{user}"
         payload = _first_events_object(self.llm.complete(_SYSTEM, user))
         if payload is None:
             payload = _first_events_object(self.llm.complete(_SYSTEM, user + _RETRY_REMINDER))
@@ -196,6 +242,15 @@ class CalendarCard:
             if event is None:
                 dropped += 1
                 continue
+            if self.from_digest:
+                # The instruction alone is a request, not a guard: an event is
+                # kept only if the digest text really contains the name the
+                # model says it took from it.
+                if not _quoted_in(item.get("quote"), digest_md):
+                    dropped += 1
+                    continue
+                if event.start < now:
+                    continue
             events.setdefault((event.title.lower(), event.start), event)
         retval = (sorted(events.values(), key=lambda e: e.start), dropped)
         return retval
@@ -271,6 +326,7 @@ def build_calendar_card(cfg: dict, llm: LLMClient) -> CalendarCard:
         duration_minutes=duration,
         guests=guests,
         title=cfg.get("title", "Events"),
+        from_digest=bool(cfg.get("from_digest", False)),
     )
     return retval
 

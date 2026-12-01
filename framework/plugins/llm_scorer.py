@@ -57,6 +57,11 @@ Three decisions worth knowing before configuring it:
     byte-for-byte what it was before this existed. Context spends the same token budget as the rest of the
     prompt, so `max_chars` and `max_tokens` are worth a thought when adding a
     long one.
+  - **A stated `floor` or `ceiling` is enforced, not clamped to** (issue #169).
+    When a config sets either, a reply outside `floor`..`ceiling` is treated as
+    unreadable: one retry naming the range, then the signal is left unscored.
+    A 5-25 rubric answered with 72 was misread, and clamping it to 25 would
+    rank it first. A config that sets neither keeps the clamp to 0..100.
   - **`today` tells the model the date** (issue #167). It is an IANA time
     zone; the prompt then carries "Today is <weekday>, <date> (<zone>)." above
     the `---` separator. Without it a rubric that marks down a past event has
@@ -169,7 +174,7 @@ def _first_score_object(raw: str) -> dict | None:
     return retval
 
 
-def _parse_score(raw: str) -> tuple[int, list[str]]:
+def _parse_number(raw: str) -> tuple[int | float, list[str]]:
     """Read `{"score": n, "reasons": [...]}` out of a model reply.
 
     Takes the first JSON object in the reply that carries a `score` key, so a
@@ -197,7 +202,14 @@ def _parse_score(raw: str) -> tuple[int, list[str]]:
         raise LLMScoreError(f"model reply has non-list 'reasons': {raw[:200]!r}")
     reasons = [str(r) for r in raw_reasons if str(r).strip()]
 
-    retval = (int(score), reasons)
+    retval = (score, reasons)
+    return retval
+
+
+def _parse_score(raw: str) -> tuple[int, list[str]]:
+    """`_parse_number` with the score truncated to a whole number."""
+    number, reasons = _parse_number(raw)
+    retval = (int(number), reasons)
     return retval
 
 
@@ -214,6 +226,7 @@ class LLMScorer:
         repeat_above: int = 0,
         context_meta: dict[str, str] | None = None,
         today: ZoneInfo | None = None,
+        strict_range: bool = False,
     ):
         self.llm = llm
         self.prompt = prompt
@@ -225,6 +238,7 @@ class LLMScorer:
         self.repeat_above = repeat_above
         self.context_meta = dict(context_meta or {})
         self.today = today
+        self.strict_range = strict_range
 
     @property
     def model_used(self) -> str | None:
@@ -308,17 +322,36 @@ class LLMScorer:
         retval = "\n".join(parts)
         return retval
 
+    def _read(self, reply: str) -> tuple[int, list[str]]:
+        """Parse one reply; with `strict_range`, a score outside the range is unreadable.
+
+        A rubric that asks for a 5-25 sum and gets 72 back was misread, usually
+        by a fallback rung answering on a 0-100 scale. Clamping would turn that
+        72 into a 25, the top of the rubric, so it is refused instead (#169).
+        """
+        number, reasons = _parse_number(reply)
+        # Checked before truncation: int() would turn 25.9 into an in-range 25.
+        if self.strict_range and not self.floor <= number <= self.ceiling:
+            raise LLMScoreError(
+                f"score {number} is outside {self.floor}..{self.ceiling} (model={self.llm.model_used})"
+            )
+        retval = (int(number), reasons)
+        return retval
+
     def _one_pass(self, user: str) -> tuple[int, list[str]]:
         reply = self.llm.complete(self.system, user)
         try:
-            score, reasons = _parse_score(reply)
+            score, reasons = self._read(reply)
         except LLMScoreError as first:
             # One retry, with the format restated. A model that drifted into
             # prose once often answers cleanly when told so; a second miss is
             # this signal's problem and goes to the runner as a ScoreError.
-            reply = self.llm.complete(self.system, user + _RETRY_REMINDER)
+            reminder = _RETRY_REMINDER
+            if self.strict_range:
+                reminder += f" The score is a whole number from {self.floor} to {self.ceiling}."
+            reply = self.llm.complete(self.system, user + reminder)
             try:
-                score, reasons = _parse_score(reply)
+                score, reasons = self._read(reply)
             except LLMScoreError as second:
                 raise LLMScoreError(
                     f"unreadable reply after one retry; first: {first}; retry: {second}"
@@ -419,5 +452,8 @@ def build(cfg: dict) -> Scorer:
         repeat_above=repeat_above,
         context_meta=context_meta,
         today=today_zone(cfg, "llm scorer"),
+        # A config that states its range means it: a reply outside it is a
+        # misread rubric. One that states neither keeps the old clamp to 0..100.
+        strict_range="floor" in cfg or "ceiling" in cfg,
     )
     return retval
