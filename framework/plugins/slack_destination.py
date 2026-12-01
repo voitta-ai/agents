@@ -75,6 +75,7 @@ destination's job, not the framework's.
 from __future__ import annotations
 
 import re
+import sys
 
 from framework.interfaces import Destination, ScoredSignal
 from framework.drafter import DraftError, Drafter, build_drafter
@@ -99,6 +100,8 @@ class _Route:
         footer: str = "",
         show_reasons: bool = True,
         identity: SlackIdentity | None = None,
+        sources: tuple[str, ...] = (),
+        draft: bool = True,
     ):
         self.transport = transport
         self.min_score = min_score
@@ -106,6 +109,43 @@ class _Route:
         self.footer = footer
         self.show_reasons = show_reasons
         self.identity = identity or SlackIdentity()
+        # Empty means "any source", which is what every route did before this
+        # existed and what every route without the key still does.
+        self.sources = sources
+        self.draft = draft
+
+
+    def selects_source(self, scored: ScoredSignal) -> bool:
+        """Whether this route's selector covers the signal's source.
+
+        Deliberately independent of `min_score`. Drafting is a property of the
+        SOURCE -- whether its terms allow a reply we did not write -- while
+        `min_score` is about delivery. Tying the two lets a threshold defeat
+        the restriction: a `draft: false` route at 80 and a general route at 60
+        would draft that source's signals scoring 70, which is the breach this
+        route option exists to prevent.
+        """
+        if not self.sources:
+            return True
+        meta = scored.signal.meta if isinstance(scored.signal.meta, dict) else {}
+        name = str(meta.get("multi_child") or scored.signal.source or "")
+        retval = name in self.sources
+        return retval
+
+    def takes(self, scored: ScoredSignal) -> bool:
+        """Whether this route accepts the signal, by score and by source.
+
+        The source is the multi source's child name when there is one
+        (`meta.multi_child`, set by `multi_source._prefixed` alongside the id
+        prefix), and otherwise the signal's own `source`. Matching the child
+        name is the point: one agent reading several children needs to treat
+        them differently, and the child name is the only stable handle on
+        which child a signal came from.
+        """
+        if scored.score < self.min_score:
+            return False
+        retval = self.selects_source(scored)
+        return retval
 
 
 # Slack's own escapes, plus the Markdown construction `framework/slack.py`
@@ -158,6 +198,8 @@ class SlackDestination:
         self._mode = mode
         self._drafter = drafter
         self._buffered: dict[int, list[str]] = {}
+        # Every source name seen this run, for the dead-selector report.
+        self._seen_sources: set[str] = set()
 
     def _format(self, route: _Route, scored: ScoredSignal, compact: bool = False) -> str:
         """Render one signal.
@@ -196,7 +238,7 @@ class SlackDestination:
             # skimming a channel cannot tell which sentences to trust as
             # quotation and which to read as judgement.
             text += "\n\n" + "\n".join(f"• _{reason}_" for reason in scored.reasons)
-        if self._drafter is not None and not compact:
+        if self._drafter is not None and not compact and self._drafts(scored):
             text += "\n\n" + self._draft_block(scored)
         return text
 
@@ -230,11 +272,77 @@ class SlackDestination:
             identity=route.identity,
         )
 
+    def _observe(self, scored: ScoredSignal) -> None:
+        """Record which source a signal came from, whatever happens to it next.
+
+        Per source name rather than per route, and before any score or route
+        filtering, because the question at flush time is "did anything from
+        this name arrive", not "did this route post something". A per-route
+        counter cannot answer it: a selector naming two sources, one of them
+        misspelled, is satisfied by a single delivery from the valid one and
+        the typo stays invisible while that child's leads go nowhere.
+        """
+        meta = scored.signal.meta if isinstance(scored.signal.meta, dict) else {}
+        name = str(meta.get("multi_child") or scored.signal.source or "")
+        if name:
+            self._seen_sources.add(name)
+
+    def _matching(self, scored: ScoredSignal) -> list[_Route]:
+        """Every route that would take this signal, in config order."""
+        retval = [route for route in self._routes if route.takes(scored)]
+        return retval
+
     def _route_for(self, scored: ScoredSignal) -> _Route | None:
-        for route in self._routes:
-            if scored.score >= route.min_score:
-                return route
-        return None
+        """The route that posts this signal: the first one that takes it."""
+        matching = self._matching(scored)
+        if not matching:
+            return None
+        retval = matching[0]
+        return retval
+
+    def _drafts(self, scored: ScoredSignal) -> bool:
+        """Whether this signal may carry a draft.
+
+        The restrictive decision wins: if ANY route whose selector covers this
+        signal's SOURCE forbids drafting, it is not drafted, even though only
+        the first matching route posts it. A source may be barred from carrying
+        AI-written text for reasons that have nothing to do with us -- some
+        terms of use require that posts and replies be the member's own, bot or
+        AI agent, supervised or not -- and a rule like that cannot be allowed to
+        depend on the order routes happen to be listed in.
+
+        Scores are deliberately not consulted here. Asking `takes()` instead
+        would mean a `draft: false` route with `min_score: 80`, beside a general
+        route at 60, drafted that source's signals scoring 70 -- a routing
+        threshold quietly defeating a terms requirement. `min_score` decides
+        where a signal is delivered; the source decides whether it may carry a
+        draft. A `draft: false` route with no `sources` therefore turns drafting
+        off for every source, which is what "no selector means any source"
+        already means everywhere else.
+        """
+        retval = all(
+            route.draft for route in self._routes if route.selects_source(scored)
+        )
+        return retval
+
+    def drafts(self, scored: ScoredSignal) -> bool:
+        """The draft decision for this signal, for a caller that drafts elsewhere.
+
+        The `approval` destination's signal mode records a proposal that a
+        configured action acts on later, and the `slack-draft` action
+        (issue #76) runs the same drafter at that point, from the stored
+        payload. That path never sees these routes, so without this method the
+        veto held for the inline draft and failed for the button -- the
+        no-draft promise broken by approving a lead, which is the one moment an
+        operator is least likely to be reading the routing config.
+
+        Public rather than inlined at the call site because the decision must
+        be made once, here, where the routes are: a second copy of the rule
+        somewhere else is a second thing to get wrong, and the one thing it
+        would get wrong is a terms requirement.
+        """
+        retval = self._drafts(scored)
+        return retval
 
     def _comment_context(self, meta: dict, parent_url: str) -> str:
         """The lines that make a comment-level lead readable (issue #151).
@@ -286,6 +394,7 @@ class SlackDestination:
         on this before it ranks and caps, so the drafter is only asked about
         signals that will actually be proposed.
         """
+        self._observe(scored)
         retval = self._route_for(scored) is not None
         return retval
 
@@ -298,6 +407,7 @@ class SlackDestination:
         or as a proposal (issue #65); the footer is kept apart because the
         caller posts through its own transport and appends it itself.
         """
+        self._observe(scored)
         route = self._route_for(scored)
         if route is None:
             return None
@@ -305,6 +415,7 @@ class SlackDestination:
         return retval
 
     def send(self, scored: ScoredSignal) -> None:
+        self._observe(scored)
         route = self._route_for(scored)
         if route is None:
             return
@@ -315,8 +426,47 @@ class SlackDestination:
             self._format(route, scored, compact=True)
         )
 
+    def report_unseen_sources(self) -> None:
+        """Name every configured source that nothing arrived from this run.
+
+        Separate from `flush()` and public because a destination that wraps
+        this one may end the run without calling `flush()` at all: the
+        `approval` destination's signal mode turns the accepted signals into
+        proposals and returns, so the report it needs most -- its routes are
+        the ones whose selectors nothing checks at startup -- was the one that
+        never ran. Reporting is the whole body of this method, it posts
+        nothing, and it is safe to call once per run from either place.
+        """
+        missing = sorted(
+            {
+                name
+                for route in self._routes
+                for name in route.sources
+                if name not in self._seen_sources
+            }
+        )
+        if not missing:
+            return
+        print(
+            f"slack destination: no signal arrived from source(s) "
+            f"{', '.join(missing)}, named by a route's 'sources'. Either that "
+            f"source was quiet this run, or the name is a typo and its signals "
+            f"are going nowhere.",
+            file=sys.stderr,
+        )
+
     def flush(self) -> None:
-        """Emit one message per route in batch mode. No-op when streaming."""
+        """Emit one message per route in batch mode, and report dead selectors.
+
+        The report runs in both modes, which is why it sits before the batch
+        check. A route whose `sources` names something that never arrives takes
+        nothing all run and says nothing about it, and this destination cannot
+        catch that at startup: it never sees the source's config, so a child
+        name is just a string here. Unreported, a typo silently routes one
+        child's leads nowhere -- the failure this repo keeps paying for, and
+        the reason #135 and #31 exist.
+        """
+        self.report_unseen_sources()
         if self._mode != "batch":
             return
         for route in self._routes:
@@ -392,8 +542,42 @@ def _build_route(
         footer=_footer(cfg, label, footer),
         show_reasons=_show_reasons(cfg, label, show_reasons),
         identity=identity_from_config(cfg, f"slack destination: {label}", identity),
+        sources=_sources(cfg, label),
+        draft=_draft(cfg, label),
     )
     return retval
+
+
+def _sources(cfg: dict, label: str) -> tuple[str, ...]:
+    """`sources` for this route: the child names it takes, or () for any."""
+    value = cfg.get("sources")
+    if value is None:
+        return ()
+    if not isinstance(value, list) or any(
+        not isinstance(item, str) or not item.strip() for item in value
+    ):
+        raise ValueError(
+            f"slack destination: {label} 'sources' must be a list of non-empty "
+            f"source names, got {value!r}"
+        )
+    retval = tuple(item.strip() for item in value)
+    return retval
+
+
+def _draft(cfg: dict, label: str) -> bool:
+    """`draft` for this route. Only a real boolean, as with `show_reasons`.
+
+    A string "false" would otherwise be truthy and draft exactly the signals an
+    operator had just told it not to -- which, where the reason for not
+    drafting is somebody's terms of use, is the one kind of typo that publishes
+    the breach instead of merely logging it.
+    """
+    value = cfg.get("draft", True)
+    if not isinstance(value, bool):
+        raise ValueError(
+            f"slack destination: {label} 'draft' must be true or false, got {value!r}"
+        )
+    return value
 
 
 _DRAFT_RESERVED = frozenset({"grounding", "max_grounding_chars", "prompt", "fields", "system",

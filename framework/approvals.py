@@ -135,6 +135,8 @@ class ApprovalsConfig:
         app_token: str = "",
         listen_for: list[Path] | None = None,
         action_page: Any = None,
+        draft_denied_all: bool = False,
+        draft_denied_sources: frozenset[str] = frozenset(),
     ):
         self.agent = agent
         self.workspace = workspace
@@ -146,10 +148,77 @@ class ApprovalsConfig:
         self.timeout = timeout
         self.app_token = app_token
         self.listen_for = listen_for or []
+        # What the workspace's routing forbids drafting *now*, as opposed to
+        # when a proposal was stored. See `draft_denials` and `_run_steps`.
+        self.draft_denied_all = draft_denied_all
+        self.draft_denied_sources = draft_denied_sources
         # An `ActionPageConfig` or None. Typed loosely because
         # framework/action_page.py imports this module, so naming its type
         # here would be a cycle; the loader builds it.
         self.action_page = action_page
+
+
+def draft_denials(destination: Any) -> tuple[bool, frozenset[str]]:
+    """The sources a destination config currently forbids drafting for.
+
+    Returns `(deny_all, names)`: `deny_all` when some route sets
+    `draft: false` with no `sources`, which turns drafting off for every
+    source, and `names` for the ones named by selective routes.
+
+    Read as data rather than by building the destination, because this runs in
+    the approvals pass: building it would want transports and bot tokens to
+    answer a question about a JSON object, and this loader deliberately
+    tolerates a half-edited `destination` block (see `load_approvals_config`).
+    The walk is generic for the same reason -- a slack destination can sit
+    under `fanout`, under `approval`, or at the top -- so it looks for route
+    lists wherever they are instead of knowing the tree's shape.
+
+    A config this cannot read yields no denials, and the stored grant then
+    decides alone, which is the behaviour from before this existed.
+    """
+    deny_all = False
+    names: set[str] = set()
+    stack: list[Any] = [destination]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            for route in _route_blocks(node):
+                if route.get("draft") is not False:
+                    continue
+                sources = route.get("sources")
+                if isinstance(sources, list) and sources:
+                    names.update(
+                        s.strip() for s in sources
+                        if isinstance(s, str) and s.strip()
+                    )
+                else:
+                    deny_all = True
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    retval = (deny_all, frozenset(names))
+    return retval
+
+
+def _route_blocks(node: dict) -> list[dict]:
+    """The route objects in one config node, in both of the forms slack takes.
+
+    Mirrors `slack_destination.build`, including its precedence: a non-empty
+    `routes` list is the routes, and otherwise the destination object *is* the
+    single route -- the flat form, for an agent that only ever posts to one
+    channel. Missing that second form meant `draft: false` written at the top
+    of a flat slack block was honoured by the sweep and invisible here, so the
+    veto held for new leads and not for a pending proposal's button. The two
+    readings of the same config have to agree, so they are written against the
+    same rule rather than each from the docs.
+    """
+    routes = node.get("routes")
+    if isinstance(routes, list) and routes:
+        retval = [r for r in routes if isinstance(r, dict)]
+        return retval
+    if node.get("type") == "slack":
+        return [node]
+    return []
 
 
 def load_approvals_config(workspace: str | Path) -> ApprovalsConfig:
@@ -180,6 +249,10 @@ def load_approvals_config(workspace: str | Path) -> ApprovalsConfig:
     agent = raw.get("agent")
     if not agent:
         raise ConfigError(f"{config_path}: 'agent' (name) is required")
+
+    # Read from the destination block as data; a block this cannot parse simply
+    # yields no denials. See `draft_denials`.
+    draft_denied_all, draft_denied_sources = draft_denials(raw.get("destination"))
 
     block = raw.get("approvals")
     if not isinstance(block, dict):
@@ -267,6 +340,8 @@ def load_approvals_config(workspace: str | Path) -> ApprovalsConfig:
         app_token=app_token,
         listen_for=listen_for,
         action_page=action_page,
+        draft_denied_all=draft_denied_all,
+        draft_denied_sources=draft_denied_sources,
     )
     return retval
 
@@ -376,6 +451,52 @@ def human_time(slack_ts: str) -> str:
     return retval
 
 
+def _live_denials(cfg: ApprovalsConfig) -> tuple[bool, frozenset[str]]:
+    """The denials as the workspace's config stands right now.
+
+    Re-read rather than taken from `cfg`, because the Socket Mode listener
+    loads its config once and then serves button clicks for as long as it runs
+    -- days, in practice. An operator who adds `draft: false` after learning
+    what a source's terms say would otherwise keep drafting on every click
+    until someone restarted the listener: the same mistake as honouring a grant
+    issued before the route existed, one process further out.
+
+    A file that has become unreadable falls back to what was loaded at startup,
+    which is the last routing known to be valid. The cost is one small JSON
+    read per approved proposal.
+    """
+    path = Path(cfg.workspace) / CONFIG_FILENAME
+    try:
+        raw = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return (cfg.draft_denied_all, cfg.draft_denied_sources)
+    if not isinstance(raw, dict):
+        return (cfg.draft_denied_all, cfg.draft_denied_sources)
+    retval = draft_denials(raw.get("destination"))
+    return retval
+
+
+def _currently_denied(cfg: ApprovalsConfig, stored: Any) -> bool:
+    """Whether the workspace's routing now forbids drafting this lead's source.
+
+    The lead's source is its multi-source child name when it has one, else the
+    source's own name; signal mode records both on the proposal. A proposal
+    with neither -- run mode's, and every proposal stored before this -- can
+    only be caught by a blanket denial, which is the honest limit: nothing
+    recorded what source it came from.
+    """
+    deny_all, denied = _live_denials(cfg)
+    if deny_all:
+        return True
+    if not denied or not isinstance(stored, dict):
+        return False
+    meta = stored.get("meta")
+    meta = meta if isinstance(meta, dict) else {}
+    name = str(meta.get("multi_child") or stored.get("source") or "").strip()
+    retval = bool(name) and name in denied
+    return retval
+
+
 def _run_steps(
     cfg: ApprovalsConfig,
     store: ProposalStore,
@@ -399,13 +520,31 @@ def _run_steps(
         retval = (results, f"action {name!r} is not in this workspace's config; known: {known}")
         return retval
 
-    merged: dict[str, Any] = dict(proposal.get("payload") or {})
+    stored = proposal.get("payload") or {}
+    merged: dict[str, Any] = dict(stored)
     context = {
         "workspace": str(cfg.workspace),
         "agent": cfg.agent,
         "proposal_id": proposal["id"],
         "action": name,
         "variant": variant,
+        # Read from the stored payload once, before any step runs, and carried
+        # in the context rather than in `merged`: `merged.update(result)` below
+        # lets each step's result overwrite payload keys, so a `command` step
+        # returning a `draft_allowed` of its own -- it may return any JSON
+        # object -- could lift a drafting ban the proposal recorded, and the
+        # ban exists because a source's terms forbid AI-written replies
+        # (voitta-ai/agents#161). Nothing a step returns reaches the context,
+        # so this value is what the destination decided and nothing else.
+        #
+        # The stored grant also has to agree with the routing as it is now. A
+        # proposal records what was true when it was stored, and the reason a
+        # `draft: false` route gets added is usually that someone has just
+        # learned a source forbids AI-written replies -- at which point every
+        # card already pending carries a grant from before they knew. Honouring
+        # those would apply the restriction to new leads only, which is the
+        # wrong half of them.
+        "draft_allowed": _granted(cfg, stored),
     }
     for i, step_cfg, skipped in plan_steps(action["steps"], variant):
         if step_cfg is None:
@@ -434,6 +573,19 @@ def _run_steps(
         store.transition(proposal["id"], STATUS_RUNNING, STATUS_RUNNING, results=results)
     retval = (results, None)
     return retval
+
+
+def _granted(cfg: ApprovalsConfig, stored: Any) -> bool | None:
+    """The drafting decision for a stored proposal: grant AND current routing.
+
+    None when the proposal records no decision at all, which an action that
+    drafts refuses -- it cannot tell that case from a workspace whose wrapped
+    destination never had routes to answer with.
+    """
+    grant = stored.get("draft_allowed") if isinstance(stored, dict) else None
+    if grant is True and _currently_denied(cfg, stored):
+        return False
+    return grant
 
 
 def _stuck_text(proposal: dict[str, Any]) -> str:

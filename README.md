@@ -745,6 +745,78 @@ launchd plist instead. Deriving the times from the plist's
 `StartCalendarInterval` is worse than it looks — it yields the times a run
 *should* have had, which is not when it ran.
 
+### A route can select its source, and decline to draft
+
+A Slack route takes every signal that clears its `min_score`. With `sources` it
+takes only the named ones, and with `draft: false` it posts them without a
+drafted reply:
+
+```json
+"routes": [
+  {"min_score": 60, "channel_id": "...", "sources": ["that-source"], "draft": false},
+  {"min_score": 60, "channel_id": "..."}
+]
+```
+
+The name matched is the `multi` source's child name — `meta.multi_child`, set
+alongside the id prefix — falling back to the signal's own `source` when there
+is no child. That is the only stable handle on which child a signal came from.
+
+`draft: false` exists for a reason that is not a preference. A source's terms
+may require that anything posted be the member's own words, written by no bot
+or AI agent, supervised or not. Where that is true, a lead from that source
+must carry no drafted reply, and before this the drafter was a property of the
+whole destination — so one agent reading several sources could not honour it
+without splitting into two agents.
+
+Two consequences worth knowing:
+
+- **The restrictive decision wins, and scores do not enter into it.** If any
+  route whose `sources` covers a signal's source sets `draft: false`, it is not
+  drafted — whatever its score, and whichever route posts it. `min_score`
+  decides *where* a signal is delivered; the source decides whether it may
+  carry a draft. Tying the two would let a threshold defeat the restriction: a
+  `draft: false` route at 80 beside a general route at 60 would draft that
+  source's signals scoring 70. A `draft: false` route with no `sources` turns
+  drafting off for every source.
+- **A source name that no signal arrived from is reported** at the end of every
+  run, named individually rather than per route — a selector listing two names
+  where one is misspelled is otherwise satisfied by the valid one, and the typo
+  stays invisible while that child's leads go nowhere. This destination never sees the source's
+  config, so a child name is only a string here and a typo cannot be caught at
+  startup — unreported, it would route one child's leads nowhere and say
+  nothing, which is the failure mode this repo keeps paying for.
+- **The veto follows the lead through approval.** Under the `approval`
+  destination's signal mode the lead becomes a proposal that a configured
+  action acts on later, and the `slack-draft` action runs the same drafter on a
+  click. That path has no routes to consult, so the decision is made here and
+  recorded on every proposal either mode stores, as `draft_allowed`.
+  Suppressing the inline draft and then drafting on approval would break the
+  restriction at the one moment nobody is reading the routing config.
+
+  Three details of that handover are deliberate. The approvals pass gives the
+  decision to each step in its **context**, not in the payload: step results
+  are merged into the payload the next step sees, so a `command` step returning
+  a `draft_allowed` of its own would otherwise lift the ban, and nothing a step
+  returns reaches the context. `slack-draft` requires an explicit grant rather
+  than rejecting an explicit refusal, because a proposal carrying no decision at
+  all is one stored before any of this existed — refusing it says so, where
+  assuming consent would draft exactly the lead the operator had just forbidden.
+  And the stored grant has to agree with the routing **as it stands when the
+  proposal is approved**: the reason a `draft: false` route gets added is
+  usually that someone has just learned a source forbids AI-written replies, at
+  which point every card already pending carries a grant from before they knew,
+  and honouring those would apply the restriction to new leads only. The
+  approvals pass reads the current denials out of `config.json` as data — it
+  builds no destination and needs no token to answer the question — so a
+  proposal's source must be recorded on it, which is why signal mode stores
+  `source` alongside `meta`. It re-reads that file per approved proposal rather
+  than trusting the config it started with, because the Socket Mode listener
+  runs for days and would otherwise serve the routing it was launched with.
+
+A route without `sources` takes everything, and drafting stays on by default,
+so an existing config behaves exactly as it did.
+
 ### One signal per comment, not per page
 
 The websearch source normally emits one signal per result page. With
