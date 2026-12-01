@@ -42,6 +42,14 @@ mark kept in `<state_dir>/biggerpockets.json`:
   delivered run (the github-releases pattern), so a failed run re-reads its
   window. A small overlap absorbs clock skew; SeenStore drops the repeats.
 
+## Failure policy
+
+Every forum is tried, and the run raises when any failed, naming each one. A
+stream source can afford to report a failed feed and carry on; this one cannot,
+because its single mark covers every forum, and finishing the run would move
+the mark past the failed forum's window. Pinned rows (`is_sticky`,
+`is_featured`) sort above reply order, so they never end paging.
+
 ## The item cap
 
 `max_items` bounds signals per run, and with them model calls. When it fires,
@@ -359,19 +367,25 @@ class BiggerPocketsSource:
             for topic in topics:
                 created = _parse_time(str(topic["created_at"]))
                 last_reply = _parse_time(str(topic.get("last_reply_at") or topic["created_at"]))
-                if last_reply < since:
-                    reached_old = True
-                    break
                 if created >= since and not topic.get("is_external_link"):
                     found.append(topic)
+                # Pinned rows sort above reply order (forum 12 lists two stickies,
+                # weeks stale, before today's topics), so only an unpinned row can
+                # show that the rest of the listing is older than the mark.
+                pinned = topic.get("is_sticky") or topic.get("is_featured")
+                if last_reply < since and not pinned:
+                    reached_old = True
+                    break
             more = (listing.get("pagination") or {}).get("has_next_page")
             if reached_old or not more:
                 break
         else:
-            print(
-                f"biggerpockets: forum {forum} still had topics newer than the mark after "
-                f"{_MAX_PAGES} pages; the rest wait for the next run",
-                file=sys.stderr,
+            # Raise rather than skip: the mark is shared by every forum, so a
+            # forum read only partly would lose its unread topics for good once
+            # commit() moved the mark past them.
+            raise RuntimeError(
+                f"forum {forum} still had topics newer than the mark after {_MAX_PAGES} "
+                f"pages of {_PER_PAGE}; lower first_run_hours or remove the state file's mark"
             )
         return found
 
@@ -408,8 +422,15 @@ class BiggerPocketsSource:
                 print(f"biggerpockets: forum {forum}: {len(topics)} new", file=sys.stderr)
                 for topic in topics:
                     candidates[int(topic["id"])] = topic
-            if errors and len(errors) == len(self.forums):
-                raise RuntimeError(f"biggerpockets: every forum failed; {'; '.join(errors[:3])}")
+            # Any failed forum fails the run, after every forum has been tried so
+            # the error names them all. Unlike a stream source, this one keeps
+            # one mark for all forums: finishing the run would advance it past
+            # the failed forum's window, and those topics would never be read.
+            if errors:
+                raise RuntimeError(
+                    f"biggerpockets: {len(errors)} of {len(self.forums)} forums failed; "
+                    f"{'; '.join(errors[:3])}"
+                )
 
             ordered = sorted(candidates.values(), key=lambda t: _parse_time(str(t["created_at"])))
             if len(ordered) > self.max_items:
@@ -493,14 +514,14 @@ def _login(token_path: Path, port: int) -> None:
         received: dict[str, str] = {}
 
         class _Callback(http.server.BaseHTTPRequestHandler):
-            def do_GET(self) -> None:  # noqa: N802 (http.server's name)
+            def do_GET(self) -> None:
                 query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
                 received.update({k: v[0] for k, v in query.items()})
                 self.send_response(200)
                 self.end_headers()
                 self.wfile.write(b"Authorized. You can close this tab.")
 
-            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 (base name)
+            def log_message(self, format: str, *args: Any) -> None:
                 pass
 
         server = http.server.HTTPServer(("127.0.0.1", port), _Callback)
