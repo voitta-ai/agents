@@ -1227,7 +1227,7 @@ not draft replies for its signals (see #161).
     "source": {
       "type": "biggerpockets",
       "forums": [80, 899, 52],
-      "token_file": "~/.config/voitta-agents/biggerpockets-oauth.json",
+      "token_file": "<workspace>/biggerpockets-oauth.json",
       "first_run_hours": 48,
       "max_items": 30
     }
@@ -1235,7 +1235,7 @@ not draft replies for its signals (see #161).
 Authorize once, interactively. This registers an OAuth client, opens one
 browser consent, and writes `token_file` at mode 0600:
 
-    python -m framework.plugins.biggerpockets_source login --token-file ~/.config/voitta-agents/biggerpockets-oauth.json
+    python -m framework.plugins.biggerpockets_source login --token-file <workspace>/biggerpockets-oauth.json
 
 **`newest` means last reply.** The MCP's `sort=newest` orders topics by
 their latest reply, so a month-old thread with a fresh reply comes first. The

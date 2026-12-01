@@ -9,7 +9,7 @@ writes, and a job that drafts replies must not draft for its signals (#161).
     "source": {
       "type": "biggerpockets",
       "forums": [80, 899, 52],
-      "token_file": "~/.config/voitta-agents/biggerpockets-oauth.json",
+      "token_file": "<workspace>/biggerpockets-oauth.json",
       "first_run_hours": 48,
       "max_items": 30
     }
