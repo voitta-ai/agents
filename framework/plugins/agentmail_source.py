@@ -95,6 +95,15 @@ agent when they edit it. An exclude here costs one config line and fails safe;
 relying on the forwarding rule fails open, silently, at the moment someone
 widens it.
 
+## One mail, several signals
+
+A notification mail announces something else -- a forum thread, a digest of
+them -- and `"parser": "<name>"` hands each matching mail to a function that
+returns the signals it announces, with their own ids and URLs (issue #174, and
+`framework/mail_parsers/` for the contract and the list). Filters still run
+first, while paging. Mail the parser finds nothing in is counted on stderr, and
+`max_signals_per_email` (default 20) bounds what one mail may yield.
+
 ## Pagination
 
 The listing is paged: a response carries `next_page_token` when more messages
@@ -111,11 +120,13 @@ from __future__ import annotations
 
 import os
 import sys
+from collections.abc import Callable
 from urllib.parse import quote
 
 import requests
 
 from framework.interfaces import Signal, Source
+from framework.mail_parsers import load as load_mail_parser
 from framework.registry import register_source
 
 _API_BASE = "https://api.agentmail.to/v0"
@@ -137,6 +148,9 @@ class AgentMailSource:
         timeout: int = 30,
         page_size: int = 50,
         max_scan: int = 0,
+        parser: Callable[[dict], list[Signal]] | None = None,
+        parser_name: str = "",
+        max_signals_per_email: int = 20,
     ):
         self.inbox = inbox
         self.limit = limit
@@ -163,6 +177,9 @@ class AgentMailSource:
         # inbox where nothing matches cannot page forever.
         self.max_scan = max_scan if max_scan > 0 else max(self.limit * 10, 200)
         self._api_key = api_key
+        self.parser = parser
+        self.parser_name = parser_name
+        self.max_signals_per_email = max_signals_per_email
 
     @property
     def _headers(self) -> dict[str, str]:
@@ -253,20 +270,65 @@ class AgentMailSource:
         retval = messages[: self.limit]
         return retval
 
-    def _body_for(self, message_id: str) -> str:
-        """Full text for one message. Message ids contain '<', '>' and '@', so
-        they must be percent-encoded into the path."""
+    def _message(self, message_id: str) -> dict:
+        """One full message. Message ids contain '<', '>' and '@', so they must
+        be percent-encoded into the path."""
         resp = requests.get(
             f"{_API_BASE}/inboxes/{self.inbox}/messages/{quote(message_id, safe='')}",
             headers=self._headers,
             timeout=self.timeout,
         )
         resp.raise_for_status()
-        msg = resp.json()
+        retval = resp.json()
+        if not isinstance(retval, dict):
+            raise RuntimeError("agentmail source: a message response was not an object")
+        return retval
+
+    def _body_for(self, message_id: str) -> str:
+        """Full text for one message."""
+        msg = self._message(message_id)
         retval = msg.get("extracted_text") or msg.get("text") or msg.get("preview") or ""
         return retval
 
+    def _parsed(self) -> list[Signal]:
+        """Signals from each matching mail, through the configured parser (issue #174).
+
+        Every matching mail is fetched in full on every run, because the parser
+        needs the body to know what the mail announces; dedupe then happens on
+        the signals' own ids, in the runner. `limit` therefore bounds the mails
+        read per run, and `max_signals_per_email` bounds what one mail may
+        yield, since each new signal costs a scoring call. A mail hitting that
+        cap is more likely misparsed than rich, so it says so.
+        """
+        signals: list[Signal] = []
+        silent = 0
+        for msg in self._list_messages():
+            message_id = msg.get("message_id") or msg.get("id")
+            if not message_id:
+                continue
+            found = self.parser(self._message(str(message_id)))
+            if not found:
+                silent += 1
+            if len(found) > self.max_signals_per_email:
+                print(
+                    f"agentmail source: parser {self.parser_name!r} found {len(found)} signals in one mail; "
+                    f"keeping the first {self.max_signals_per_email} (max_signals_per_email). "
+                    "A count this high usually means the format was misread.",
+                    file=sys.stderr,
+                )
+                found = found[: self.max_signals_per_email]
+            signals.extend(found)
+        if silent:
+            print(
+                f"agentmail source: parser {self.parser_name!r} found nothing in {silent} matching mail(s)",
+                file=sys.stderr,
+            )
+        retval = signals
+        return retval
+
     def fetch(self) -> list[Signal]:
+        if self.parser is not None:
+            return self._parsed()
         signals: list[Signal] = []
         for msg in self._list_messages():
             message_id = msg.get("message_id") or msg.get("id")
@@ -337,6 +399,15 @@ def build(cfg: dict) -> Source:
     if not api_key:
         raise RuntimeError(f"agentmail source needs the API key in ${key_env}")
 
+    parser_name = cfg.get("parser", "")
+    if not isinstance(parser_name, str):
+        raise RuntimeError("agentmail source: 'parser' is the name of a mail parser")
+    max_signals = int(cfg.get("max_signals_per_email", 20))
+    if max_signals < 1:
+        raise RuntimeError("agentmail source: 'max_signals_per_email' is at least 1")
+    if parser_name and not cfg.get("fetch_body", True):
+        raise RuntimeError("agentmail source: a 'parser' reads the mail body, so 'fetch_body' cannot be false")
+
     retval = AgentMailSource(
         inbox=inbox,
         api_key=api_key,
@@ -351,5 +422,8 @@ def build(cfg: dict) -> Source:
         timeout=int(cfg.get("timeout", 30)),
         page_size=int(cfg.get("page_size", 50)),
         max_scan=int(cfg.get("max_scan", 0)),
+        parser=load_mail_parser(parser_name) if parser_name else None,
+        parser_name=parser_name,
+        max_signals_per_email=max_signals,
     )
     return retval
