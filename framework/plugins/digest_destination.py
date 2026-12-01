@@ -105,7 +105,8 @@ shown. A weekly events announcement runs past 800 characters, and a cut at
 `today` (an IANA time zone, issue #167) appends "Today is <weekday>,
 <date> (<zone>)." to the prompt. A model is never told the date otherwise, so a
 prompt that says to leave out anything past cannot be obeyed. Unset, the prompt
-is unchanged.
+is unchanged. It reaches the digest's own prompt only: a `calendar_card` extracts
+from the same items separately and keeps events up to two days old (issue #168).
 
 `calendar_card` posts a second message after a non-empty digest: the events
 the run's items announce, each with an "Add to calendar" link button. See
