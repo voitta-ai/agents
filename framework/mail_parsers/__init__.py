@@ -33,9 +33,14 @@ from framework.interfaces import Signal
 
 # name -> module. Listed, not discovered, so a config can only name a parser
 # that is part of this codebase.
-_PARSERS = {
-    "contractortalk": "framework.mail_parsers.contractortalk",
-}
+#
+# Empty since 0.4.1. The one parser shipped in 0.4.0 read a forum's new-thread
+# notifications, and that forum's terms turned out to count its emails as part
+# of the site and to bar processing its content with automated or AI tools. So:
+# before adding a parser, read the sender's terms, and in particular how they
+# define the site. Mail a service sends you is not automatically yours to feed
+# to a model.
+_PARSERS: dict[str, str] = {}
 
 
 class MailParseError(RuntimeError):
@@ -45,7 +50,7 @@ class MailParseError(RuntimeError):
 def load(name: str) -> Callable[[dict], list[Signal]]:
     module_name = _PARSERS.get(name)
     if module_name is None:
-        known = ", ".join(sorted(_PARSERS))
+        known = ", ".join(sorted(_PARSERS)) or "none"
         raise RuntimeError(f"agentmail source: unknown parser {name!r}; known parsers: {known}")
     retval = importlib.import_module(module_name).parse
     return retval
