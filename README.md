@@ -672,6 +672,16 @@ When the digest's prompt selects among the items, set `"from_digest": true` in
 `calendar_card`: the card then lists only the events the digest names, and none
 that have already started.
 
+The `llm` scorer normally sends its prompt and the text it scores as one
+string. `"structured": true` sends them apart: the prompt in the system turn,
+and the text, its title and any `context_meta` values as fields of one JSON
+object that the system turn declares to be other people's words. Use it where
+the text or its context is written by someone with a reason to steer the score.
+Measured on one model, a parent title telling the scorer to give 0 cut a real
+lead's median from 62 to 15 in the default shape and left it at 58 in this one.
+It changes the prompt, so scores shift; compare repeated passes before
+switching an agent whose gate was tuned on the default.
+
 A model is not told the date. When a rubric or a digest prompt depends on it
 ("leave out anything already past"), set `"today": "<IANA zone>"` on the `llm`
 scorer, the `digest` destination, or both: the prompt then carries today's
