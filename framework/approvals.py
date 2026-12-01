@@ -182,24 +182,43 @@ def draft_denials(destination: Any) -> tuple[bool, frozenset[str]]:
     while stack:
         node = stack.pop()
         if isinstance(node, dict):
-            routes = node.get("routes")
-            if isinstance(routes, list):
-                for route in routes:
-                    if not isinstance(route, dict) or route.get("draft") is not False:
-                        continue
-                    sources = route.get("sources")
-                    if isinstance(sources, list) and sources:
-                        names.update(
-                            s.strip() for s in sources
-                            if isinstance(s, str) and s.strip()
-                        )
-                    else:
-                        deny_all = True
+            for route in _route_blocks(node):
+                if route.get("draft") is not False:
+                    continue
+                sources = route.get("sources")
+                if isinstance(sources, list) and sources:
+                    names.update(
+                        s.strip() for s in sources
+                        if isinstance(s, str) and s.strip()
+                    )
+                else:
+                    deny_all = True
             stack.extend(node.values())
         elif isinstance(node, list):
             stack.extend(node)
     retval = (deny_all, frozenset(names))
     return retval
+
+
+def _route_blocks(node: dict) -> list[dict]:
+    """The route objects in one config node, in both of the forms slack takes.
+
+    Mirrors `slack_destination.build`, including its precedence: a non-empty
+    `routes` list is the routes, and otherwise the destination object *is* the
+    single route -- the flat form, for an agent that only ever posts to one
+    channel. Missing that second form meant `draft: false` written at the top
+    of a flat slack block was honoured by the sweep and invisible here, so the
+    veto held for new leads and not for a pending proposal's button. The two
+    readings of the same config have to agree, so they are written against the
+    same rule rather than each from the docs.
+    """
+    routes = node.get("routes")
+    if isinstance(routes, list) and routes:
+        retval = [r for r in routes if isinstance(r, dict)]
+        return retval
+    if node.get("type") == "slack":
+        return [node]
+    return []
 
 
 def load_approvals_config(workspace: str | Path) -> ApprovalsConfig:
@@ -432,6 +451,31 @@ def human_time(slack_ts: str) -> str:
     return retval
 
 
+def _live_denials(cfg: ApprovalsConfig) -> tuple[bool, frozenset[str]]:
+    """The denials as the workspace's config stands right now.
+
+    Re-read rather than taken from `cfg`, because the Socket Mode listener
+    loads its config once and then serves button clicks for as long as it runs
+    -- days, in practice. An operator who adds `draft: false` after learning
+    what a source's terms say would otherwise keep drafting on every click
+    until someone restarted the listener: the same mistake as honouring a grant
+    issued before the route existed, one process further out.
+
+    A file that has become unreadable falls back to what was loaded at startup,
+    which is the last routing known to be valid. The cost is one small JSON
+    read per approved proposal.
+    """
+    path = Path(cfg.workspace) / CONFIG_FILENAME
+    try:
+        raw = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return (cfg.draft_denied_all, cfg.draft_denied_sources)
+    if not isinstance(raw, dict):
+        return (cfg.draft_denied_all, cfg.draft_denied_sources)
+    retval = draft_denials(raw.get("destination"))
+    return retval
+
+
 def _currently_denied(cfg: ApprovalsConfig, stored: Any) -> bool:
     """Whether the workspace's routing now forbids drafting this lead's source.
 
@@ -441,14 +485,15 @@ def _currently_denied(cfg: ApprovalsConfig, stored: Any) -> bool:
     only be caught by a blanket denial, which is the honest limit: nothing
     recorded what source it came from.
     """
-    if cfg.draft_denied_all:
+    deny_all, denied = _live_denials(cfg)
+    if deny_all:
         return True
-    if not cfg.draft_denied_sources or not isinstance(stored, dict):
+    if not denied or not isinstance(stored, dict):
         return False
     meta = stored.get("meta")
     meta = meta if isinstance(meta, dict) else {}
     name = str(meta.get("multi_child") or stored.get("source") or "").strip()
-    retval = bool(name) and name in cfg.draft_denied_sources
+    retval = bool(name) and name in denied
     return retval
 
 

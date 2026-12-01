@@ -810,7 +810,9 @@ Two consequences worth knowing:
   approvals pass reads the current denials out of `config.json` as data — it
   builds no destination and needs no token to answer the question — so a
   proposal's source must be recorded on it, which is why signal mode stores
-  `source` alongside `meta`.
+  `source` alongside `meta`. It re-reads that file per approved proposal rather
+  than trusting the config it started with, because the Socket Mode listener
+  runs for days and would otherwise serve the routing it was launched with.
 
 A route without `sources` takes everything, and drafting stays on by default,
 so an existing config behaves exactly as it did.
