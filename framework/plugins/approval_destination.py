@@ -141,7 +141,10 @@ text), `score`, `reasons`, `meta`, `rendered`, the message as posted, and
 this source from carrying an AI-written draft (voitta-ai/agents#161). An action
 that drafts must honour it: the `slack-draft` action refuses outright, because
 the alternative is that approving a lead publishes the very thing a source's
-terms of use forbid. The
+terms of use forbid. It is recorded on every proposal either mode stores, which
+is what lets that action require a decision rather than accept the absence of a
+refusal, and the approvals executor passes it to each step in the context, out
+of reach of what earlier steps return. The
 same announce-first, store-second rule holds across the whole run: every id is
 reserved, every message posted, and only then is anything stored, in one
 write.
@@ -378,15 +381,20 @@ class ApprovalDestination:
         if callable(self._report_sources):
             self._report_sources()
 
-    def _draft_allowed(self, scored: ScoredSignal) -> bool:
+    def _draft_allowed(self, scored: ScoredSignal | None) -> bool:
         """Whether an action may draft from this proposal.
 
         Asked here, while the signal and its source are still in hand, and
         stored with the payload: the action runs later, from a payload, and
         cannot work it out for itself -- it has no routes and the signal it
         rebuilds carries `source: "proposal"`.
+
+        `scored` is None in run mode, where there is no one signal to ask
+        about; see the note at that call. A wrapped destination with no routes
+        to answer from leaves drafting allowed, which is what every destination
+        without per-route drafting has always done.
         """
-        if not callable(self._drafts):
+        if not callable(self._drafts) or scored is None:
             return True
         retval = bool(self._drafts(scored))
         return retval
@@ -417,6 +425,14 @@ class ApprovalDestination:
             return
 
         payload = dict(rendered)
+        # Run mode has no per-signal decision to record: it wraps a destination
+        # that renders a whole batch, and `render()` is what run mode requires
+        # -- the slack destination does not have it, so a destination with
+        # routes cannot be wrapped here. The key is still written, because what
+        # makes the `slack-draft` action able to demand a decision is that
+        # every proposal stored by this version carries one; a proposal without
+        # it is one from before, and is refused.
+        payload["draft_allowed"] = self._draft_allowed(None)
         # Every id is taken before anything is announced, and nothing is stored
         # until every announcement is out: both modes announce first and store
         # second, in one write.

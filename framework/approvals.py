@@ -399,13 +399,23 @@ def _run_steps(
         retval = (results, f"action {name!r} is not in this workspace's config; known: {known}")
         return retval
 
-    merged: dict[str, Any] = dict(proposal.get("payload") or {})
+    stored = proposal.get("payload") or {}
+    merged: dict[str, Any] = dict(stored)
     context = {
         "workspace": str(cfg.workspace),
         "agent": cfg.agent,
         "proposal_id": proposal["id"],
         "action": name,
         "variant": variant,
+        # Read from the stored payload once, before any step runs, and carried
+        # in the context rather than in `merged`: `merged.update(result)` below
+        # lets each step's result overwrite payload keys, so a `command` step
+        # returning a `draft_allowed` of its own -- it may return any JSON
+        # object -- could lift a drafting ban the proposal recorded, and the
+        # ban exists because a source's terms forbid AI-written replies
+        # (voitta-ai/agents#161). Nothing a step returns reaches the context,
+        # so this value is what the destination decided and nothing else.
+        "draft_allowed": stored.get("draft_allowed") if isinstance(stored, dict) else None,
     }
     for i, step_cfg, skipped in plan_steps(action["steps"], variant):
         if step_cfg is None:

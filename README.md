@@ -789,11 +789,20 @@ Two consequences worth knowing:
 - **The veto follows the lead through approval.** Under the `approval`
   destination's signal mode the lead becomes a proposal that a configured
   action acts on later, and the `slack-draft` action runs the same drafter on a
-  click. That path has no routes to consult, so the decision is made here,
-  stored with the proposal as `draft_allowed`, and `slack-draft` refuses a
-  proposal carrying `false` — before the model call, with a message naming the
-  route. Suppressing the inline draft and then drafting on approval would break
-  the restriction at the one moment nobody is reading the routing config.
+  click. That path has no routes to consult, so the decision is made here and
+  recorded on every proposal either mode stores, as `draft_allowed`.
+  Suppressing the inline draft and then drafting on approval would break the
+  restriction at the one moment nobody is reading the routing config.
+
+  Two details of that handover are deliberate. The approvals pass gives the
+  decision to each step in its **context**, not in the payload: step results
+  are merged into the payload the next step sees, so a `command` step returning
+  a `draft_allowed` of its own would otherwise lift the ban, and nothing a step
+  returns reaches the context. And `slack-draft` requires an explicit grant
+  rather than rejecting an explicit refusal, because a proposal carrying no
+  decision at all is one stored before any of this existed — refusing it says
+  so and asks for a re-run, where assuming consent would draft exactly the lead
+  the operator had just forbidden.
 
 A route without `sources` takes everything, and drafting stays on by default,
 so an existing config behaves exactly as it did.

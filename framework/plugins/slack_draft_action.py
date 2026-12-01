@@ -32,13 +32,26 @@ Config keys:
 The signal comes from the proposal's payload, as the approval destination's
 signal mode records it (issue #65): `text`, `url`, `score`, `reasons`, `meta`.
 
-A proposal whose payload carries `draft_allowed: false` fails the step without
-a model call. The approval destination sets it when the routing that produced
-the lead forbids that source from carrying an AI-written draft
-(voitta-ai/agents#161) -- typically because the site's terms require that posts
-and replies be the member's own, bot or AI agent, supervised or not. Failing is
-right where skipping is not: the step was configured deliberately, the
-configuration contradicts the routing, and an operator who clicked a draft
+This step needs the proposal to authorize drafting, and fails without a model
+call when it does not. The approval destination records the decision on every
+proposal it stores, from the routing that produced the lead: a source whose
+route sets `draft: false` may not carry an AI-written draft
+(voitta-ai/agents#161), typically because the site's terms require that posts
+and replies be the member's own, bot or AI agent, supervised or not.
+
+The authorization is read from the step context, not from the payload. The
+approvals executor merges each step's result into the payload the next step
+sees, so a `command` step returning a `draft_allowed` of its own would
+otherwise lift the ban; nothing a step returns reaches the context.
+
+A grant is required rather than a refusal being rejected, because the two ways
+a decision can be missing are not distinguishable from here and one of them is
+a proposal stored before any of this existed. Such a proposal is refused and
+says so, which is the safe direction: re-running the agent reissues it with a
+decision attached.
+
+Failing is right where skipping is not: the step was configured deliberately,
+the configuration contradicts the routing, and an operator who clicked a draft
 button needs to be told why nothing came rather than left waiting. The
 approvals pass reports it in the channel.
 
@@ -86,12 +99,21 @@ class SlackDraftAction:
         # Before the model call, and before anything is posted: this is the
         # second half of the per-route draft veto, and the half that runs on a
         # click rather than in a sweep.
-        if payload.get("draft_allowed") is False:
+        allowed = context.get("draft_allowed")
+        if allowed is False:
             raise RuntimeError(
                 f"{_LABEL}: this lead's source is configured not to carry an "
                 f"AI-written draft (a 'draft: false' route in the slack "
                 f"destination), so no draft was generated. Either drop this "
                 f"action for these leads or allow drafting for that source."
+            )
+        if allowed is not True:
+            raise RuntimeError(
+                f"{_LABEL}: this proposal records no drafting decision, so it "
+                f"was stored before per-route drafting existed and nothing here "
+                f"knows whether its source may carry an AI-written draft. "
+                f"Re-run the agent to reissue it; every proposal stored now "
+                f"carries the decision."
             )
         workspace = context.get("workspace")
         root = Path(workspace).parent if workspace else None
