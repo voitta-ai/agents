@@ -794,15 +794,23 @@ Two consequences worth knowing:
   Suppressing the inline draft and then drafting on approval would break the
   restriction at the one moment nobody is reading the routing config.
 
-  Two details of that handover are deliberate. The approvals pass gives the
+  Three details of that handover are deliberate. The approvals pass gives the
   decision to each step in its **context**, not in the payload: step results
   are merged into the payload the next step sees, so a `command` step returning
   a `draft_allowed` of its own would otherwise lift the ban, and nothing a step
-  returns reaches the context. And `slack-draft` requires an explicit grant
-  rather than rejecting an explicit refusal, because a proposal carrying no
-  decision at all is one stored before any of this existed — refusing it says
-  so and asks for a re-run, where assuming consent would draft exactly the lead
-  the operator had just forbidden.
+  returns reaches the context. `slack-draft` requires an explicit grant rather
+  than rejecting an explicit refusal, because a proposal carrying no decision at
+  all is one stored before any of this existed — refusing it says so, where
+  assuming consent would draft exactly the lead the operator had just forbidden.
+  And the stored grant has to agree with the routing **as it stands when the
+  proposal is approved**: the reason a `draft: false` route gets added is
+  usually that someone has just learned a source forbids AI-written replies, at
+  which point every card already pending carries a grant from before they knew,
+  and honouring those would apply the restriction to new leads only. The
+  approvals pass reads the current denials out of `config.json` as data — it
+  builds no destination and needs no token to answer the question — so a
+  proposal's source must be recorded on it, which is why signal mode stores
+  `source` alongside `meta`.
 
 A route without `sources` takes everything, and drafting stays on by default,
 so an existing config behaves exactly as it did.

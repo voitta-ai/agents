@@ -137,8 +137,12 @@ above the gate posts nothing at all, as a streaming lead agent does.
 Each proposal's payload is the lead itself, for an action to template from:
 `text`, `url`, `title` (the source's `meta.title`, else the first line of the
 text), `score`, `reasons`, `meta`, `rendered`, the message as posted, and
+`source`, and
 `draft_allowed`, which is false when the wrapped destination's routing forbids
-this source from carrying an AI-written draft (voitta-ai/agents#161). An action
+this source from carrying an AI-written draft (voitta-ai/agents#161). `source`
+is recorded so that the approvals pass can re-check the decision against the
+routing as it stands when the proposal is approved, rather than trusting one
+taken before the operator learned the source's terms. An action
 that drafts must honour it: the `slack-draft` action refuses outright, because
 the alternative is that approving a lead publishes the very thing a source's
 terms of use forbid. It is recorded on every proposal either mode stores, which
@@ -352,6 +356,7 @@ class ApprovalDestination:
                 "reasons": list(scored.reasons),
                 "meta": meta,
                 "rendered": body,
+                "source": sig.source,
                 "draft_allowed": self._draft_allowed(scored),
             }
             reserved = [self._store.reserve(action, payload) for action in self._actions]
