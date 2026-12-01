@@ -47,8 +47,22 @@ otherwise lift the ban; nothing a step returns reaches the context.
 A grant is required rather than a refusal being rejected, because the two ways
 a decision can be missing are not distinguishable from here and one of them is
 a proposal stored before any of this existed. Such a proposal is refused and
-says so, which is the safe direction: re-running the agent reissues it with a
-decision attached.
+says so, which is the safe direction. The refusal does not tell the operator to
+re-run the agent: the lead was marked seen when the proposal was stored, so a
+normal run skips it and reissues nothing. It names the lead's url, so the draft
+can be written by hand, and says that reissuing means dropping that id from the
+workspace's `state/seen.json` first.
+
+What the grant covers is the proposal, not the text that reaches the model. A
+preceding step may return `text`, `url` or `meta` of its own, and the executor
+merges them into what this step drafts from -- which is what makes a step that
+fetches the full post worth configuring. A step that replaces the lead
+*outright* therefore drafts the replacement under the original lead's grant.
+That is left as it is deliberately: a `command` step is operator-written code
+running with the agent's own authority, and an operator able to add one is the
+same principal who sets `draft: false` in the first place, so pinning this step
+to the originally authorized fields would buy nothing and would break the
+enrichment the step sequence exists for.
 
 Failing is right where skipping is not: the step was configured deliberately,
 the configuration contradicts the routing, and an operator who clicked a draft
@@ -112,8 +126,11 @@ class SlackDraftAction:
                 f"{_LABEL}: this proposal records no drafting decision, so it "
                 f"was stored before per-route drafting existed and nothing here "
                 f"knows whether its source may carry an AI-written draft. "
-                f"Re-run the agent to reissue it; every proposal stored now "
-                f"carries the decision."
+                f"Write this one by hand if its source allows it: "
+                f"{payload.get('url') or '(no url recorded)'}. Re-running the "
+                f"agent will not reissue it -- the lead was marked seen when "
+                f"this proposal was stored -- so reissuing it means dropping "
+                f"that id from the workspace's state/seen.json first."
             )
         workspace = context.get("workspace")
         root = Path(workspace).parent if workspace else None
