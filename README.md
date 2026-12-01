@@ -771,12 +771,18 @@ without splitting into two agents.
 
 Two consequences worth knowing:
 
-- **The restrictive decision wins.** If several routes would take a signal and
-  any of them sets `draft: false`, it is not drafted, even though only the
-  first route posts it. A rule of that kind must not depend on the order routes
-  happen to be listed in.
-- **A selector that matches nothing is reported** at the end of every run,
-  naming the sources it looked for. This destination never sees the source's
+- **The restrictive decision wins, and scores do not enter into it.** If any
+  route whose `sources` covers a signal's source sets `draft: false`, it is not
+  drafted — whatever its score, and whichever route posts it. `min_score`
+  decides *where* a signal is delivered; the source decides whether it may
+  carry a draft. Tying the two would let a threshold defeat the restriction: a
+  `draft: false` route at 80 beside a general route at 60 would draft that
+  source's signals scoring 70. A `draft: false` route with no `sources` turns
+  drafting off for every source.
+- **A source name that no signal arrived from is reported** at the end of every
+  run, named individually rather than per route — a selector listing two names
+  where one is misspelled is otherwise satisfied by the valid one, and the typo
+  stays invisible while that child's leads go nowhere. This destination never sees the source's
   config, so a child name is only a string here and a typo cannot be caught at
   startup — unreported, it would route one child's leads nowhere and say
   nothing, which is the failure mode this repo keeps paying for.

@@ -113,9 +113,24 @@ class _Route:
         # existed and what every route without the key still does.
         self.sources = sources
         self.draft = draft
-        # Counted so that a selector naming a source that never appears can be
-        # reported at the end of the run. See `SlackDestination.flush`.
-        self.selected = 0
+
+
+    def selects_source(self, scored: ScoredSignal) -> bool:
+        """Whether this route's selector covers the signal's source.
+
+        Deliberately independent of `min_score`. Drafting is a property of the
+        SOURCE -- whether its terms allow a reply we did not write -- while
+        `min_score` is about delivery. Tying the two lets a threshold defeat
+        the restriction: a `draft: false` route at 80 and a general route at 60
+        would draft that source's signals scoring 70, which is the breach this
+        route option exists to prevent.
+        """
+        if not self.sources:
+            return True
+        meta = scored.signal.meta if isinstance(scored.signal.meta, dict) else {}
+        name = str(meta.get("multi_child") or scored.signal.source or "")
+        retval = name in self.sources
+        return retval
 
     def takes(self, scored: ScoredSignal) -> bool:
         """Whether this route accepts the signal, by score and by source.
@@ -129,11 +144,7 @@ class _Route:
         """
         if scored.score < self.min_score:
             return False
-        if not self.sources:
-            return True
-        meta = scored.signal.meta if isinstance(scored.signal.meta, dict) else {}
-        name = str(meta.get("multi_child") or scored.signal.source or "")
-        retval = name in self.sources
+        retval = self.selects_source(scored)
         return retval
 
 
@@ -187,6 +198,8 @@ class SlackDestination:
         self._mode = mode
         self._drafter = drafter
         self._buffered: dict[int, list[str]] = {}
+        # Every source name seen this run, for the dead-selector report.
+        self._seen_sources: set[str] = set()
 
     def _format(self, route: _Route, scored: ScoredSignal, compact: bool = False) -> str:
         """Render one signal.
@@ -259,6 +272,21 @@ class SlackDestination:
             identity=route.identity,
         )
 
+    def _observe(self, scored: ScoredSignal) -> None:
+        """Record which source a signal came from, whatever happens to it next.
+
+        Per source name rather than per route, and before any score or route
+        filtering, because the question at flush time is "did anything from
+        this name arrive", not "did this route post something". A per-route
+        counter cannot answer it: a selector naming two sources, one of them
+        misspelled, is satisfied by a single delivery from the valid one and
+        the typo stays invisible while that child's leads go nowhere.
+        """
+        meta = scored.signal.meta if isinstance(scored.signal.meta, dict) else {}
+        name = str(meta.get("multi_child") or scored.signal.source or "")
+        if name:
+            self._seen_sources.add(name)
+
     def _matching(self, scored: ScoredSignal) -> list[_Route]:
         """Every route that would take this signal, in config order."""
         retval = [route for route in self._routes if route.takes(scored)]
@@ -275,15 +303,26 @@ class SlackDestination:
     def _drafts(self, scored: ScoredSignal) -> bool:
         """Whether this signal may carry a draft.
 
-        The restrictive decision wins: if ANY route that would take this signal
-        forbids drafting, it is not drafted, even though only the first route
-        posts it. A source may be barred from carrying AI-written text for
-        reasons that have nothing to do with us -- BiggerPockets' terms require
-        that posts and replies be the member's own, bot or AI agent, supervised
-        or not -- and a rule like that cannot be allowed to depend on the order
-        routes happen to be listed in.
+        The restrictive decision wins: if ANY route whose selector covers this
+        signal's SOURCE forbids drafting, it is not drafted, even though only
+        the first matching route posts it. A source may be barred from carrying
+        AI-written text for reasons that have nothing to do with us -- some
+        terms of use require that posts and replies be the member's own, bot or
+        AI agent, supervised or not -- and a rule like that cannot be allowed to
+        depend on the order routes happen to be listed in.
+
+        Scores are deliberately not consulted here. Asking `takes()` instead
+        would mean a `draft: false` route with `min_score: 80`, beside a general
+        route at 60, drafted that source's signals scoring 70 -- a routing
+        threshold quietly defeating a terms requirement. `min_score` decides
+        where a signal is delivered; the source decides whether it may carry a
+        draft. A `draft: false` route with no `sources` therefore turns drafting
+        off for every source, which is what "no selector means any source"
+        already means everywhere else.
         """
-        retval = all(route.draft for route in self._matching(scored))
+        retval = all(
+            route.draft for route in self._routes if route.selects_source(scored)
+        )
         return retval
 
     def _comment_context(self, meta: dict, parent_url: str) -> str:
@@ -336,6 +375,7 @@ class SlackDestination:
         on this before it ranks and caps, so the drafter is only asked about
         signals that will actually be proposed.
         """
+        self._observe(scored)
         retval = self._route_for(scored) is not None
         return retval
 
@@ -348,6 +388,7 @@ class SlackDestination:
         or as a proposal (issue #65); the footer is kept apart because the
         caller posts through its own transport and appends it itself.
         """
+        self._observe(scored)
         route = self._route_for(scored)
         if route is None:
             return None
@@ -355,10 +396,10 @@ class SlackDestination:
         return retval
 
     def send(self, scored: ScoredSignal) -> None:
+        self._observe(scored)
         route = self._route_for(scored)
         if route is None:
             return
-        route.selected += 1
         if self._mode == "stream":
             self._post(route, self._format(route, scored))
             return
@@ -377,14 +418,22 @@ class SlackDestination:
         child's leads nowhere -- the failure this repo keeps paying for, and
         the reason #135 and #31 exist.
         """
-        for route in self._routes:
-            if route.sources and not route.selected:
-                print(
-                    f"slack destination: route for source(s) "
-                    f"{', '.join(sorted(route.sources))} took no signal this run. "
-                    f"If that name is a typo, that source's signals went nowhere.",
-                    file=sys.stderr,
-                )
+        missing = sorted(
+            {
+                name
+                for route in self._routes
+                for name in route.sources
+                if name not in self._seen_sources
+            }
+        )
+        if missing:
+            print(
+                f"slack destination: no signal arrived from source(s) "
+                f"{', '.join(missing)}, named by a route's 'sources'. Either that "
+                f"source was quiet this run, or the name is a typo and its signals "
+                f"are going nowhere.",
+                file=sys.stderr,
+            )
         if self._mode != "batch":
             return
         for route in self._routes:
