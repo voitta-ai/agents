@@ -102,6 +102,12 @@ either change reads exactly the prompt it always did.
 shown. A weekly events announcement runs past 800 characters, and a cut at
 800 dropped the second half of the week from the digest without a trace.
 
+`today` (an IANA time zone, issue #167) appends "Today is <weekday>,
+<date> (<zone>)." to the prompt. A model is never told the date otherwise, so a
+prompt that says to leave out anything past cannot be obeyed. Unset, the prompt
+is unchanged. It reaches the digest's own prompt only: a `calendar_card` extracts
+from the same items separately and keeps events up to two days old (issue #168).
+
 `calendar_card` posts a second message after a non-empty digest: the events
 the run's items announce, each with an "Add to calendar" link button. See
 `framework/calendar_card.py` for its config and why the model only extracts.
@@ -111,6 +117,7 @@ Contract: see docs/PLUGIN-CONTRACT.md.
 from __future__ import annotations
 
 import json
+from zoneinfo import ZoneInfo
 
 import requests
 
@@ -118,6 +125,7 @@ from framework.calendar_card import CalendarCard, build_calendar_card, warn
 from framework.interfaces import Destination, ScoredSignal
 from framework.llm import LLMClient, LLMError, build_client
 from framework.registry import register_destination
+from framework.today import today_line, today_zone
 from framework.slack import (
     SlackIdentity,
     SlackTransport,
@@ -245,6 +253,7 @@ class DigestDestination:
         identity: SlackIdentity | None = None,
         calendar_card: CalendarCard | None = None,
         max_item_chars: int = 800,
+        today: ZoneInfo | None = None,
     ):
         self.transport = transport
         self.llm = llm
@@ -264,6 +273,7 @@ class DigestDestination:
         self.identity = identity or SlackIdentity()
         self.calendar_card = calendar_card
         self.max_item_chars = max_item_chars
+        self.today = today
         self._buffered: list[ScoredSignal] = []
 
     def send(self, scored: ScoredSignal) -> None:
@@ -355,7 +365,10 @@ class DigestDestination:
             return retval
 
         dropped = max(0, len(self._buffered) - self.max_signals)
-        user = f"{self.prompt}\n\n---\n\n{self._render_items()}"
+        prompt = self.prompt
+        if self.today is not None:
+            prompt = f"{prompt}\n\n{today_line(self.today)}"
+        user = f"{prompt}\n\n---\n\n{self._render_items()}"
         if self.fields:
             drafted = self._complete_fields(user)
         else:
@@ -541,6 +554,7 @@ def build(cfg: dict) -> Destination:
         show_scores=show_scores,
         identity=identity_from_config(cfg, "digest destination"),
         max_item_chars=int(cfg.get("max_item_chars", 800)),
+        today=today_zone(cfg, "digest destination"),
         calendar_card=build_calendar_card(cfg["calendar_card"], llm) if cfg.get("calendar_card") else None,
     )
     return retval
