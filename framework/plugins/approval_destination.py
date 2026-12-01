@@ -136,7 +136,12 @@ above the gate posts nothing at all, as a streaming lead agent does.
 
 Each proposal's payload is the lead itself, for an action to template from:
 `text`, `url`, `title` (the source's `meta.title`, else the first line of the
-text), `score`, `reasons`, `meta`, and `rendered`, the message as posted. The
+text), `score`, `reasons`, `meta`, `rendered`, the message as posted, and
+`draft_allowed`, which is false when the wrapped destination's routing forbids
+this source from carrying an AI-written draft (voitta-ai/agents#161). An action
+that drafts must honour it: the `slack-draft` action refuses outright, because
+the alternative is that approving a lead publishes the very thing a source's
+terms of use forbid. The
 same announce-first, store-second rule holds across the whole run: every id is
 reserved, every message posted, and only then is anything stored, in one
 write.
@@ -199,6 +204,12 @@ class ApprovalDestination:
         self._render = getattr(wrapped, "render", None)
         self._accepts = getattr(wrapped, "accepts", None)
         self._render_signal = getattr(wrapped, "render_signal", None)
+        # Both optional: this destination wraps whatever renders, and only the
+        # slack destination has routes to answer from. A wrapped destination
+        # with no opinion leaves drafting allowed, which is what every
+        # destination without per-route drafting has always done.
+        self._drafts = getattr(wrapped, "drafts", None)
+        self._report_sources = getattr(wrapped, "report_unseen_sources", None)
         self._actions = actions
         self._store = store
         self._transport = transport
@@ -338,6 +349,7 @@ class ApprovalDestination:
                 "reasons": list(scored.reasons),
                 "meta": meta,
                 "rendered": body,
+                "draft_allowed": self._draft_allowed(scored),
             }
             reserved = [self._store.reserve(action, payload) for action in self._actions]
             self._announce("", body, reserved)
@@ -360,6 +372,24 @@ class ApprovalDestination:
                 f"{len(left_out)} more signal(s) passed the gate but were not proposed "
                 f"this run (max_proposals is {self._max_proposals}):\n{links}"
             )
+        # Last, because it is a diagnostic about the run as a whole and the
+        # proposals are the run's product. It writes to stderr and posts
+        # nothing, so it cannot cost a proposal its message.
+        if callable(self._report_sources):
+            self._report_sources()
+
+    def _draft_allowed(self, scored: ScoredSignal) -> bool:
+        """Whether an action may draft from this proposal.
+
+        Asked here, while the signal and its source are still in hand, and
+        stored with the payload: the action runs later, from a payload, and
+        cannot work it out for itself -- it has no routes and the signal it
+        rebuilds carries `source: "proposal"`.
+        """
+        if not callable(self._drafts):
+            return True
+        retval = bool(self._drafts(scored))
+        return retval
 
     def flush(self) -> None:
         if self._mode == MODE_SIGNAL:

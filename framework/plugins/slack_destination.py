@@ -325,6 +325,25 @@ class SlackDestination:
         )
         return retval
 
+    def drafts(self, scored: ScoredSignal) -> bool:
+        """The draft decision for this signal, for a caller that drafts elsewhere.
+
+        The `approval` destination's signal mode records a proposal that a
+        configured action acts on later, and the `slack-draft` action
+        (issue #76) runs the same drafter at that point, from the stored
+        payload. That path never sees these routes, so without this method the
+        veto held for the inline draft and failed for the button -- the
+        no-draft promise broken by approving a lead, which is the one moment an
+        operator is least likely to be reading the routing config.
+
+        Public rather than inlined at the call site because the decision must
+        be made once, here, where the routes are: a second copy of the rule
+        somewhere else is a second thing to get wrong, and the one thing it
+        would get wrong is a terms requirement.
+        """
+        retval = self._drafts(scored)
+        return retval
+
     def _comment_context(self, meta: dict, parent_url: str) -> str:
         """The lines that make a comment-level lead readable (issue #151).
 
@@ -407,6 +426,35 @@ class SlackDestination:
             self._format(route, scored, compact=True)
         )
 
+    def report_unseen_sources(self) -> None:
+        """Name every configured source that nothing arrived from this run.
+
+        Separate from `flush()` and public because a destination that wraps
+        this one may end the run without calling `flush()` at all: the
+        `approval` destination's signal mode turns the accepted signals into
+        proposals and returns, so the report it needs most -- its routes are
+        the ones whose selectors nothing checks at startup -- was the one that
+        never ran. Reporting is the whole body of this method, it posts
+        nothing, and it is safe to call once per run from either place.
+        """
+        missing = sorted(
+            {
+                name
+                for route in self._routes
+                for name in route.sources
+                if name not in self._seen_sources
+            }
+        )
+        if not missing:
+            return
+        print(
+            f"slack destination: no signal arrived from source(s) "
+            f"{', '.join(missing)}, named by a route's 'sources'. Either that "
+            f"source was quiet this run, or the name is a typo and its signals "
+            f"are going nowhere.",
+            file=sys.stderr,
+        )
+
     def flush(self) -> None:
         """Emit one message per route in batch mode, and report dead selectors.
 
@@ -418,22 +466,7 @@ class SlackDestination:
         child's leads nowhere -- the failure this repo keeps paying for, and
         the reason #135 and #31 exist.
         """
-        missing = sorted(
-            {
-                name
-                for route in self._routes
-                for name in route.sources
-                if name not in self._seen_sources
-            }
-        )
-        if missing:
-            print(
-                f"slack destination: no signal arrived from source(s) "
-                f"{', '.join(missing)}, named by a route's 'sources'. Either that "
-                f"source was quiet this run, or the name is a typo and its signals "
-                f"are going nowhere.",
-                file=sys.stderr,
-            )
+        self.report_unseen_sources()
         if self._mode != "batch":
             return
         for route in self._routes:

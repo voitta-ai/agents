@@ -32,6 +32,16 @@ Config keys:
 The signal comes from the proposal's payload, as the approval destination's
 signal mode records it (issue #65): `text`, `url`, `score`, `reasons`, `meta`.
 
+A proposal whose payload carries `draft_allowed: false` fails the step without
+a model call. The approval destination sets it when the routing that produced
+the lead forbids that source from carrying an AI-written draft
+(voitta-ai/agents#161) -- typically because the site's terms require that posts
+and replies be the member's own, bot or AI agent, supervised or not. Failing is
+right where skipping is not: the step was configured deliberately, the
+configuration contradicts the routing, and an operator who clicked a draft
+button needs to be told why nothing came rather than left waiting. The
+approvals pass reports it in the channel.
+
 A draft that fails fails the step, unlike at post time. There the lead is the
 thing worth keeping, so a missing draft is a note under it; here the draft is
 the whole job, and a click that produced nothing must say so. The approvals
@@ -73,6 +83,16 @@ class SlackDraftAction:
         self._timeout = timeout
 
     def execute(self, payload: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
+        # Before the model call, and before anything is posted: this is the
+        # second half of the per-route draft veto, and the half that runs on a
+        # click rather than in a sweep.
+        if payload.get("draft_allowed") is False:
+            raise RuntimeError(
+                f"{_LABEL}: this lead's source is configured not to carry an "
+                f"AI-written draft (a 'draft: false' route in the slack "
+                f"destination), so no draft was generated. Either drop this "
+                f"action for these leads or allow drafting for that source."
+            )
         workspace = context.get("workspace")
         root = Path(workspace).parent if workspace else None
         drafter = drafter_with_llm(self._block, self._inputs, _LABEL, workspace, root)

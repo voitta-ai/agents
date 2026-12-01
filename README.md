@@ -786,6 +786,14 @@ Two consequences worth knowing:
   config, so a child name is only a string here and a typo cannot be caught at
   startup — unreported, it would route one child's leads nowhere and say
   nothing, which is the failure mode this repo keeps paying for.
+- **The veto follows the lead through approval.** Under the `approval`
+  destination's signal mode the lead becomes a proposal that a configured
+  action acts on later, and the `slack-draft` action runs the same drafter on a
+  click. That path has no routes to consult, so the decision is made here,
+  stored with the proposal as `draft_allowed`, and `slack-draft` refuses a
+  proposal carrying `false` — before the model call, with a message naming the
+  route. Suppressing the inline draft and then drafting on approval would break
+  the restriction at the one moment nobody is reading the routing config.
 
 A route without `sources` takes everything, and drafting stays on by default,
 so an existing config behaves exactly as it did.
