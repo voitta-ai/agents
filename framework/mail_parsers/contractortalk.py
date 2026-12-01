@@ -35,39 +35,40 @@ _SUBJECT = re.compile(
     r'^(?P<author>.+?) posted a new discussion "(?P<title>.+)" in watched forum "(?P<forum>.+)"\s*$',
     re.DOTALL,
 )
-_URL = re.compile(r"https?://[^\s()<>\"]+")
 _THREAD_PATH = re.compile(r"^/threads/(?:[^/]*\.)?(?P<id>\d+)(?:/|$)")
-_HEADER_END = "******"
-_FOOTER = "View Discussion"
+# The header's closing words and the footer's two lines, matched whole. A title
+# or a post may contain "View Discussion", "******" or a link to another
+# thread; only the furniture has these exact shapes, and the footer is the
+# last thing in the mail, so the last match is taken.
+_HEADER_END = "to a forum you are following ******"
+_FOOTER = re.compile(r"View Discussion \((?P<url>https?://[^\s()<>\"]+)\)\s*\n\s*View All Following")
 
 
-def _thread_url(text: str) -> tuple[str, str]:
-    """(thread id, clean thread URL) from the first thread link on the forum's own host."""
-    retval = None
-    for raw in _URL.findall(text):
-        parts = urlsplit(raw)
-        match = _THREAD_PATH.match(parts.path)
-        if parts.hostname == _HOST and match:
-            thread_id = match.group("id")
-            # Rebuilt from the matched path alone: no query, no fragment, and
-            # no trailing "unread" segment.
-            slug = parts.path.split("/")[2]
-            retval = (thread_id, f"https://{_HOST}/threads/{slug}/")
-            break
-    if retval is None:
-        raise MailParseError("contractortalk: a new-discussion mail carries no thread link on the forum's host")
+def _split(text: str) -> tuple[str, str]:
+    """(excerpt, raw thread link) from the mail's own structure."""
+    footers = list(_FOOTER.finditer(text))
+    if not footers:
+        raise MailParseError("contractortalk: a new-discussion mail has no 'View Discussion (link)' footer")
+    footer = footers[-1]
+    head = text.find(_HEADER_END, 0, footer.start())
+    if head == -1:
+        raise MailParseError("contractortalk: a new-discussion mail has no announcement header before its footer")
+    body = text[head + len(_HEADER_END):footer.start()]
+    excerpt = "\n".join(line.strip() for line in body.splitlines()).strip()
+    retval = (excerpt, footer.group("url"))
     return retval
 
 
-def _excerpt(text: str) -> str:
-    """The post's words: what lies between the announcement header and the footer links."""
-    head_end = text.rfind(_HEADER_END, 0, text.find(_FOOTER) if _FOOTER in text else len(text))
-    foot = text.find(_FOOTER)
-    if head_end == -1 or foot == -1 or foot < head_end:
-        raise MailParseError("contractortalk: a new-discussion mail has no header or no 'View Discussion' line")
-    body = text[head_end + len(_HEADER_END):foot]
-    lines = [line.strip() for line in body.splitlines()]
-    retval = "\n".join(lines).strip()
+def _thread(raw: str) -> tuple[str, str]:
+    """(thread id, clean thread URL) from the footer's link, which must be on the forum's host."""
+    parts = urlsplit(raw)
+    match = _THREAD_PATH.match(parts.path)
+    if parts.hostname != _HOST or not match:
+        raise MailParseError("contractortalk: the 'View Discussion' link is not a thread on the forum's host")
+    # Rebuilt from the matched path alone: no query, no fragment, and no
+    # trailing "unread" segment.
+    slug = parts.path.split("/")[2]
+    retval = (match.group("id"), f"https://{_HOST}/threads/{slug}/")
     return retval
 
 
@@ -82,11 +83,12 @@ def parse(message: dict) -> list[Signal]:
     domain = address.rsplit("@", 1)[-1]
     if match and (domain == _SENDER_DOMAIN or domain.endswith("." + _SENDER_DOMAIN)):
         text = str(message.get("text") or "")
-        thread_id, url = _thread_url(text)
+        excerpt, link = _split(text)
+        thread_id, url = _thread(link)
         retval.append(
             Signal(
                 id=f"contractortalk-thread-{thread_id}",
-                text=_excerpt(text),
+                text=excerpt,
                 url=url,
                 source="contractortalk",
                 meta={
