@@ -36,7 +36,9 @@ Config, under the digest destination:
     }
 
 `from_digest` (default false) limits the card to the events the digest itself
-names, and skips any that have already started. Use it when the digest's prompt
+names, and skips any that have already started. The model must quote each
+event's name from the digest, and code drops an event whose quote the digest
+does not contain. Use it when the digest's prompt
 selects among the items, as an event roundup does; leave it off when every
 event an item announces belongs on the card.
 
@@ -76,7 +78,9 @@ _SYSTEM = (
 
 _DIGEST_LEAD = (
     "DIGEST. Extract only events this digest names as dated events. An event "
-    "that appears in the source items but not in this digest is not wanted."
+    "that appears in the source items but not in this digest is not wanted. "
+    'Give each event one more field, "quote": the event\'s name copied '
+    "character for character from the digest."
 )
 _ITEMS_LEAD = (
     "SOURCE ITEMS. Use these only to find the date, start time, time zone and "
@@ -129,6 +133,21 @@ def _first_events_object(raw: str) -> dict | None:
         if isinstance(candidate, dict) and isinstance(candidate.get("events"), list):
             retval = candidate
         pos = raw.find("{", pos + 1)
+    return retval
+
+
+def _squash(text: str) -> str:
+    """Lowercased letters and digits only, so Markdown marks, entities' spacing and case do not matter."""
+    retval = "".join(ch for ch in html.unescape(text).lower() if ch.isalnum())
+    return retval
+
+
+def _quoted_in(quote: object, digest_md: str) -> bool:
+    """Whether `quote` is a name the digest text contains (at least 6 letters or digits of it)."""
+    retval = False
+    if isinstance(quote, str):
+        needle = _squash(quote)
+        retval = len(needle) >= 6 and needle in _squash(digest_md)
     return retval
 
 
@@ -204,7 +223,8 @@ class CalendarCard:
         contradicts the message above it (#168). The digest text says which
         events; the items still supply the dates, times and links. An event
         that has already started is then skipped too, since a digest told to
-        leave out the past must not be followed by a button for yesterday.
+        leave out the past must not be followed by a button for yesterday. An
+        event whose quoted name is not in the digest text counts as unreadable.
         """
         user = self._items(buffered)
         if self.from_digest:
@@ -222,8 +242,15 @@ class CalendarCard:
             if event is None:
                 dropped += 1
                 continue
-            if self.from_digest and event.start < now:
-                continue
+            if self.from_digest:
+                # The instruction alone is a request, not a guard: an event is
+                # kept only if the digest text really contains the name the
+                # model says it took from it.
+                if not _quoted_in(item.get("quote"), digest_md):
+                    dropped += 1
+                    continue
+                if event.start < now:
+                    continue
             events.setdefault((event.title.lower(), event.start), event)
         retval = (sorted(events.values(), key=lambda e: e.start), dropped)
         return retval

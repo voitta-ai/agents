@@ -174,7 +174,7 @@ def _first_score_object(raw: str) -> dict | None:
     return retval
 
 
-def _parse_score(raw: str) -> tuple[int, list[str]]:
+def _parse_number(raw: str) -> tuple[int | float, list[str]]:
     """Read `{"score": n, "reasons": [...]}` out of a model reply.
 
     Takes the first JSON object in the reply that carries a `score` key, so a
@@ -202,7 +202,14 @@ def _parse_score(raw: str) -> tuple[int, list[str]]:
         raise LLMScoreError(f"model reply has non-list 'reasons': {raw[:200]!r}")
     reasons = [str(r) for r in raw_reasons if str(r).strip()]
 
-    retval = (int(score), reasons)
+    retval = (score, reasons)
+    return retval
+
+
+def _parse_score(raw: str) -> tuple[int, list[str]]:
+    """`_parse_number` with the score truncated to a whole number."""
+    number, reasons = _parse_number(raw)
+    retval = (int(number), reasons)
     return retval
 
 
@@ -322,12 +329,13 @@ class LLMScorer:
         by a fallback rung answering on a 0-100 scale. Clamping would turn that
         72 into a 25, the top of the rubric, so it is refused instead (#169).
         """
-        score, reasons = _parse_score(reply)
-        if self.strict_range and not self.floor <= score <= self.ceiling:
+        number, reasons = _parse_number(reply)
+        # Checked before truncation: int() would turn 25.9 into an in-range 25.
+        if self.strict_range and not self.floor <= number <= self.ceiling:
             raise LLMScoreError(
-                f"score {score} is outside {self.floor}..{self.ceiling} (model={self.llm.model_used})"
+                f"score {number} is outside {self.floor}..{self.ceiling} (model={self.llm.model_used})"
             )
-        retval = (score, reasons)
+        retval = (int(number), reasons)
         return retval
 
     def _one_pass(self, user: str) -> tuple[int, list[str]]:
