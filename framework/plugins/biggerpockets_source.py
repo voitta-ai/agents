@@ -40,7 +40,16 @@ mark kept in `<state_dir>/biggerpockets.json`:
   per-item cost; the runner's dedupe happens after `fetch()` and cannot save it.
 - The mark advances only in `commit()`, which the runner calls after a
   delivered run (the github-releases pattern), so a failed run re-reads its
-  window. A small overlap absorbs clock skew; SeenStore drops the repeats.
+  window.
+- Every mark is a server timestamp, never the local clock: the newest
+  `last_reply_at` or `created_at` the listing showed, or, when the cap fired,
+  the last emitted topic's `created_at` (topics tied with it are emitted with
+  it, and the window excludes the mark itself). With no clock skew to absorb
+  there is no overlap. An overlap would be worse than useless under the cap: already-seen
+  topics inside it would take cap slots, and with enough of them every run would
+  re-emit the same batch, SeenStore would drop it, and the mark would never move.
+- A listing whose `topics` or `pagination` is not the expected shape raises.
+  Read as "no more topics", it would let the mark move past what was unread.
 
 ## Failure policy
 
@@ -63,8 +72,9 @@ fires: a full cap is more often a misconfigured window than a busy forum.
 consent and writes `token_file`. Each run refreshes the access token when it is
 within a minute of expiry. The file is written mode 0600, through a temporary
 file and rename, and lives wherever `token_file` says. Keep it outside the
-workspace `state/` directory and outside any git checkout. No token value is
-ever printed, put into a signal, or included in an exception.
+workspace `state/` directory and outside any git checkout; both `login` and the
+source refuse such a path. No token value is ever printed, put into a signal,
+or included in an exception.
 
     python -m framework.plugins.biggerpockets_source login --token-file PATH
 
@@ -119,7 +129,6 @@ DEFAULT_FIRST_RUN_HOURS = 48
 DEFAULT_MAX_ITEMS = 30
 _PER_PAGE = 50
 _MAX_PAGES = 10
-_OVERLAP = timedelta(minutes=15)
 _REFRESH_MARGIN_SECONDS = 60
 _TIMEOUT = 30.0
 
@@ -356,18 +365,27 @@ class BiggerPocketsSource:
         tmp.write_text(json.dumps(state, indent=2) + "\n")
         os.replace(tmp, self.state_path)
 
-    def _new_topics(self, mcp: _Mcp, forum: int, since: datetime) -> list[dict]:
+    def _new_topics(self, mcp: _Mcp, forum: int, since: datetime) -> tuple[list[dict], datetime | None]:
+        """Topics created after `since`, and the newest server time seen."""
         found: list[dict] = []
+        newest: datetime | None = None
         for page in range(1, _MAX_PAGES + 1):
             listing = mcp.call_tool("list_forum_topics", {
                 "forum_id": forum, "sort": "newest", "page": page, "per_page": _PER_PAGE,
             })
-            topics = listing.get("topics") or []
+            topics = listing.get("topics")
+            pagination = listing.get("pagination")
+            if not isinstance(topics, list) or not isinstance(pagination, dict) or not isinstance(
+                pagination.get("has_next_page"), bool
+            ):
+                raise RuntimeError(f"forum {forum} page {page}: listing is not the expected shape")
             reached_old = False
             for topic in topics:
                 created = _parse_time(str(topic["created_at"]))
                 last_reply = _parse_time(str(topic.get("last_reply_at") or topic["created_at"]))
-                if created >= since and not topic.get("is_external_link"):
+                latest = max(created, last_reply)
+                newest = latest if newest is None or latest > newest else newest
+                if created > since and not topic.get("is_external_link"):
                     found.append(topic)
                 # Pinned rows sort above reply order (forum 12 lists two stickies,
                 # weeks stale, before today's topics), so only an unpinned row can
@@ -376,7 +394,7 @@ class BiggerPocketsSource:
                 if last_reply < since and not pinned:
                     reached_old = True
                     break
-            more = (listing.get("pagination") or {}).get("has_next_page")
+            more = pagination["has_next_page"]
             if reached_old or not more:
                 break
         else:
@@ -387,7 +405,7 @@ class BiggerPocketsSource:
                 f"forum {forum} still had topics newer than the mark after {_MAX_PAGES} "
                 f"pages of {_PER_PAGE}; lower first_run_hours or remove the state file's mark"
             )
-        return found
+        return found, newest
 
     def _signal(self, mcp: _Mcp, topic: dict) -> Signal:
         thread = mcp.call_tool("get_forum_topic_thread", {"topic_id": int(topic["id"]), "limit": 1})
@@ -405,8 +423,8 @@ class BiggerPocketsSource:
         return retval
 
     def fetch(self) -> list[Signal]:
-        started = datetime.now(timezone.utc)
         since = self._mark()
+        newest_seen: datetime | None = None
         with httpx.Client(timeout=_TIMEOUT, headers={"User-Agent": _USER_AGENT}) as client:
             tokens = _Tokens(self.token_path)
             mcp = _Mcp(client, tokens.access_token(client))
@@ -414,7 +432,7 @@ class BiggerPocketsSource:
             errors: list[str] = []
             for forum in self.forums:
                 try:
-                    topics = self._new_topics(mcp, forum, since - _OVERLAP)
+                    topics, newest = self._new_topics(mcp, forum, since)
                 except (RuntimeError, httpx.HTTPError, KeyError, ValueError) as exc:
                     errors.append(f"forum {forum}: {type(exc).__name__}: {str(exc)[:200]}")
                     print(f"biggerpockets: {errors[-1]}", file=sys.stderr)
@@ -422,6 +440,8 @@ class BiggerPocketsSource:
                 print(f"biggerpockets: forum {forum}: {len(topics)} new", file=sys.stderr)
                 for topic in topics:
                     candidates[int(topic["id"])] = topic
+                if newest is not None and (newest_seen is None or newest > newest_seen):
+                    newest_seen = newest
             # Any failed forum fails the run, after every forum has been tried so
             # the error names them all. Unlike a stream source, this one keeps
             # one mark for all forums: finishing the run would advance it past
@@ -440,10 +460,15 @@ class BiggerPocketsSource:
                     "often means a window problem than a busy forum.",
                     file=sys.stderr,
                 )
-                ordered = ordered[: self.max_items]
-                self._pending = _parse_time(str(ordered[-1]["created_at"]))
+                # The window is exclusive, so a cut between two topics created in
+                # the same second would lose the second one: keep every tie.
+                cut = _parse_time(str(ordered[self.max_items - 1]["created_at"]))
+                ordered = [t for t in ordered if _parse_time(str(t["created_at"])) <= cut]
+                self._pending = cut
             else:
-                self._pending = started
+                # A quiet run keeps the mark where it was, which can only cost
+                # a little more paging next time, never a missed topic.
+                self._pending = max(since, newest_seen) if newest_seen else None
             signals = [self._signal(mcp, topic) for topic in ordered]
         retval = signals
         return retval
@@ -470,11 +495,7 @@ def build(cfg: dict) -> Source:
         raise RuntimeError("biggerpockets source needs 'state_dir' (`agent run` injects <workspace>/state)")
     token_path = Path(str(token_file)).expanduser()
     state_path = Path(str(state_dir)).expanduser() / STATE_FILENAME
-    if token_path.resolve().parent == state_path.resolve().parent:
-        raise RuntimeError(
-            "biggerpockets: 'token_file' must not sit in the state directory, where backups of "
-            "seen.json would copy it"
-        )
+    _check_token_path(token_path, state_path.parent)
     first_run_hours = cfg.get("first_run_hours", DEFAULT_FIRST_RUN_HOURS)
     max_items = cfg.get("max_items", DEFAULT_MAX_ITEMS)
     for key, value in (("first_run_hours", first_run_hours), ("max_items", max_items)):
@@ -490,8 +511,27 @@ def build(cfg: dict) -> Source:
     return retval
 
 
+def _check_token_path(token_path: Path, state_dir: Path | None) -> None:
+    """Refuse a token path under the state directory or inside a git work tree.
+
+    State gets copied by hand (`seen.json.bak-...`), and a checkout gets
+    staged and pushed; either would multiply a credential that, because old
+    refresh tokens are never revoked, stays live for as long as any copy does.
+    """
+    resolved = token_path.expanduser().resolve()
+    if state_dir is not None and resolved.is_relative_to(state_dir.expanduser().resolve()):
+        raise RuntimeError(f"biggerpockets: token_file {token_path} is under the state directory")
+    for parent in resolved.parents:
+        if (parent / ".git").exists():
+            raise RuntimeError(f"biggerpockets: token_file {token_path} is inside a git work tree ({parent})")
+
+
 def _login(token_path: Path, port: int) -> None:
     """Register a client, run one browser consent, and write the token file."""
+    try:
+        _check_token_path(token_path, None)
+    except RuntimeError as exc:
+        raise SystemExit(f"login: {exc}") from None
     redirect = f"http://127.0.0.1:{port}/callback"
     with httpx.Client(timeout=_TIMEOUT, headers={"User-Agent": _USER_AGENT}) as client:
         registered = client.post(_REGISTRATION_URL, json={
