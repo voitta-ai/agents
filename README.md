@@ -668,6 +668,10 @@ A long announcement may need `max_item_chars` (default 800), the share of each
 item's text the digest model is shown; the card's extraction reads up to 4000
 characters per item regardless.
 
+When the digest's prompt selects among the items, set `"from_digest": true` in
+`calendar_card`: the card then lists only the events the digest names, and none
+that have already started.
+
 A model is not told the date. When a rubric or a digest prompt depends on it
 ("leave out anything already past"), set `"today": "<IANA zone>"` on the `llm`
 scorer, the `digest` destination, or both: the prompt then carries today's

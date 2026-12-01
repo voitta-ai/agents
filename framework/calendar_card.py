@@ -35,6 +35,11 @@ Config, under the digest destination:
       "title": "Events"
     }
 
+`from_digest` (default false) limits the card to the events the digest itself
+names, and skips any that have already started. Use it when the digest's prompt
+selects among the items, as an event roundup does; leave it off when every
+event an item announces belongs on the card.
+
 `timezone` is required: it is the zone the card shows times in, and a default
 would silently be someone else's.
 """
@@ -67,6 +72,15 @@ _SYSTEM = (
     "the year that puts the event on or after the date the post was made. Do "
     "not convert times between zones. List an event once even if the post "
     "repeats it. No events: {\"events\": []}."
+)
+
+_DIGEST_LEAD = (
+    "DIGEST. Extract only events this digest names as dated events. An event "
+    "that appears in the source items but not in this digest is not wanted."
+)
+_ITEMS_LEAD = (
+    "SOURCE ITEMS. Use these only to find the date, start time, time zone and "
+    "link of the events the digest names."
 )
 
 _RETRY_REMINDER = (
@@ -163,8 +177,10 @@ class CalendarCard:
         duration_minutes: int = 60,
         guests: list[str] | None = None,
         title: str = "Events",
+        from_digest: bool = False,
     ):
         self.llm = llm
+        self.from_digest = from_digest
         self.display_zone = display_zone
         self.duration = timedelta(minutes=duration_minutes)
         self.guests = guests or []
@@ -180,9 +196,19 @@ class CalendarCard:
         retval = "\n\n---\n\n".join(parts)
         return retval
 
-    def extract(self, buffered: list[ScoredSignal]) -> tuple[list[Event], int]:
-        """The events the items announce, deduped and in time order, and how many were unreadable."""
+    def extract(self, buffered: list[ScoredSignal], digest_md: str = "") -> tuple[list[Event], int]:
+        """The events the items announce, deduped and in time order, and how many were unreadable.
+
+        With `from_digest`, only events the digest itself names are wanted: the
+        digest's model decided what to show, and a card listing what it left out
+        contradicts the message above it (#168). The digest text says which
+        events; the items still supply the dates, times and links. An event
+        that has already started is then skipped too, since a digest told to
+        leave out the past must not be followed by a button for yesterday.
+        """
         user = self._items(buffered)
+        if self.from_digest:
+            user = f"{_DIGEST_LEAD}\n\n{digest_md.strip()}\n\n{_ITEMS_LEAD}\n\n{user}"
         payload = _first_events_object(self.llm.complete(_SYSTEM, user))
         if payload is None:
             payload = _first_events_object(self.llm.complete(_SYSTEM, user + _RETRY_REMINDER))
@@ -195,6 +221,8 @@ class CalendarCard:
             event = _event(item, now)
             if event is None:
                 dropped += 1
+                continue
+            if self.from_digest and event.start < now:
                 continue
             events.setdefault((event.title.lower(), event.start), event)
         retval = (sorted(events.values(), key=lambda e: e.start), dropped)
@@ -271,6 +299,7 @@ def build_calendar_card(cfg: dict, llm: LLMClient) -> CalendarCard:
         duration_minutes=duration,
         guests=guests,
         title=cfg.get("title", "Events"),
+        from_digest=bool(cfg.get("from_digest", False)),
     )
     return retval
 

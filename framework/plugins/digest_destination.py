@@ -105,8 +105,8 @@ shown. A weekly events announcement runs past 800 characters, and a cut at
 `today` (an IANA time zone, issue #167) appends "Today is <weekday>,
 <date> (<zone>)." to the prompt. A model is never told the date otherwise, so a
 prompt that says to leave out anything past cannot be obeyed. Unset, the prompt
-is unchanged. It reaches the digest's own prompt only: a `calendar_card` extracts
-from the same items separately and keeps events up to two days old (issue #168).
+is unchanged. It reaches the digest's own prompt only; a `calendar_card` follows the
+digest's choices only when it sets `from_digest` (issue #168).
 
 `calendar_card` posts a second message after a non-empty digest: the events
 the run's items announce, each with an "Add to calendar" link button. See
@@ -454,10 +454,10 @@ class DigestDestination:
 
         self._post(f"{header}\n\n{rendered['body_md']}\n\n{rendered['footer']}")
         if self.calendar_card is not None:
-            self._post_calendar_card(self.calendar_card)
+            self._post_calendar_card(self.calendar_card, rendered["body_md"])
         self._buffered.clear()
 
-    def _post_calendar_card(self, card: CalendarCard) -> None:
+    def _post_calendar_card(self, card: CalendarCard, digest_md: str) -> None:
         """The events the run's items announce, as a second message (see framework/calendar_card.py).
 
         Posted only when there are events. A failure here is said in the channel
@@ -466,7 +466,7 @@ class DigestDestination:
         the same digest again to retry a card.
         """
         try:
-            events, dropped = card.extract(self._buffered[: self.max_signals])
+            events, dropped = card.extract(self._buffered[: self.max_signals], digest_md)
             if events:
                 post_message(
                     self.transport,
