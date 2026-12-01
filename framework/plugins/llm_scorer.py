@@ -57,6 +57,10 @@ Three decisions worth knowing before configuring it:
     byte-for-byte what it was before this existed. Context spends the same token budget as the rest of the
     prompt, so `max_chars` and `max_tokens` are worth a thought when adding a
     long one.
+  - **`today` tells the model the date** (issue #167). It is an IANA time
+    zone; the prompt then carries "Today is <weekday>, <date> (<zone>)." above
+    the `---` separator. Without it a rubric that marks down a past event has
+    nothing to compare the event's date to. Unset, the prompt is unchanged.
 
 Cost and latency: one model call per new signal, which is fine at the fetch
 sizes and schedules the deployed agents run at (25 signals every few hours) and
@@ -77,10 +81,12 @@ from __future__ import annotations
 import json
 import math
 import statistics
+from zoneinfo import ZoneInfo
 
 from framework.interfaces import ScoredSignal, ScoreError, Scorer, Signal
 from framework.llm import LLMClient, build_client
 from framework.registry import register_scorer
+from framework.today import today_line, today_zone
 
 # Why the bands, and why "be strict" is no longer the last word.
 #
@@ -207,6 +213,7 @@ class LLMScorer:
         repeats: int = 1,
         repeat_above: int = 0,
         context_meta: dict[str, str] | None = None,
+        today: ZoneInfo | None = None,
     ):
         self.llm = llm
         self.prompt = prompt
@@ -217,6 +224,7 @@ class LLMScorer:
         self.repeats = repeats
         self.repeat_above = repeat_above
         self.context_meta = dict(context_meta or {})
+        self.today = today
 
     @property
     def model_used(self) -> str | None:
@@ -290,7 +298,10 @@ class LLMScorer:
         # split, not splitlines()[0]: an empty body (a commit with no message)
         # has no first line, and that must not raise before the model is asked.
         first_line = body.split("\n", 1)[0]
-        parts = [self.prompt] + self._context_block(signal) + ["", "---", ""]
+        parts = [self.prompt]
+        if self.today is not None:
+            parts += ["", today_line(self.today)]
+        parts += self._context_block(signal) + ["", "---", ""]
         if title and title != first_line:
             parts.append(f"Title: {title}")
         parts.append(body)
@@ -407,5 +418,6 @@ def build(cfg: dict) -> Scorer:
         repeats=repeats,
         repeat_above=repeat_above,
         context_meta=context_meta,
+        today=today_zone(cfg, "llm scorer"),
     )
     return retval

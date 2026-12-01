@@ -668,6 +668,11 @@ A long announcement may need `max_item_chars` (default 800), the share of each
 item's text the digest model is shown; the card's extraction reads up to 4000
 characters per item regardless.
 
+A model is not told the date. When a rubric or a digest prompt depends on it
+("leave out anything already past"), set `"today": "<IANA zone>"` on the `llm`
+scorer, the `digest` destination, or both: the prompt then carries today's
+weekday and date in that zone.
+
 Steps are **action** plugins, the fourth kind (`docs/PLUGIN-CONTRACT.md`).
 Later steps see earlier results by `{name}` templating over the proposal's
 payload merged with each step's returned dict. Shipped:
