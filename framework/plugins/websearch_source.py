@@ -58,6 +58,30 @@ Three consequences, each deliberate:
 is not a comment: snippets run about 150 characters, which was measured too
 short to carry a job, a workaround or a budget.
 
+## Pages are fetched directly, on purpose
+
+`_page_text` makes its own HTTP request to the result URL, with this module's
+own User-Agent, and parses the HTML with the standard library. It does not go
+through Firecrawl's scrape endpoint or any other fetching service, and it must
+not be changed to.
+
+The reason is not performance. Firecrawl's scrape chooses a provider by itself:
+a plain scrape of a public post URL came back on 2026-11-30 with
+`provider.id: "scrapecreators"` in its response metadata, without that provider
+being asked for. So routing page fetches through it would quietly make this
+source a client of a third-party scraping service — the exact route ruled out
+for Reddit on 2026-11-30, after the pain-points study had independently
+concluded the same thing on 2026-11-12. The search backends are a different
+matter and stay as they are: they return titles, snippets and URLs, and no
+`scrapeOptions` is ever sent, so nothing fetches a page on this source's behalf.
+
+The pressure to change this is real and will come from one place. `_page_text`
+fails with `no visible text (page is probably rendered by JavaScript)` on pages
+a scraping service would render, and swapping in a scrape call is a two-line
+change that makes that error disappear. If that trade is ever worth making, it
+is a decision to record here, not a refactor to slip in: check `provider.id` on
+every response and refuse anything served by a third-party provider.
+
 Why a search API rather than a scraped SERP: it is documented and takes a key,
 so nothing here depends on a page's markup holding still. The retired LinkedIn
 scraper broke silently against a changed DOM while still reporting successful
@@ -202,6 +226,16 @@ _TRACKING_PARAMS = frozenset(
 # Wide enough to carry a comment's own sentences, short enough that a window
 # rarely swallows the next comment whole. Measured against nothing: it is a
 # starting value to tune once a real sweep has been read.
+# Sent on every page fetch, not only when configured. A client that sets no
+# User-Agent gets whatever its HTTP library supplies -- `python-requests/2.x`
+# here -- and Cloudflare answers that with 403 "error code: 1010" on sites that
+# sit behind it, which is most forums. Measured 2026-11-30 against a site this
+# source is meant to read. The failure is hard to read from the outside: every
+# page comes back 403 and the run looks like the fetch is broken rather than
+# like a missing header. The reddit and rss sources have carried a descriptive
+# UA since they were written; this one was overlooked.
+_DEFAULT_USER_AGENT = "voitta-agents:websearch-source/1.0 (+https://github.com/voitta-ai/agents)"
+
 _DEFAULT_PASSAGE_CHARS = 600
 
 # How close two matches must be to count as one person speaking. About a
@@ -362,7 +396,7 @@ class WebSearchSource:
         delay_seconds: float = 1.1,
         timeout: int = 30,
         page_timeout: int = 20,
-        user_agent: str = "",
+        user_agent: str = _DEFAULT_USER_AGENT,
         self_identification: list[str] | None = None,
         passage_chars: int = _DEFAULT_PASSAGE_CHARS,
         max_passages_per_page: int = 5,
@@ -513,7 +547,7 @@ class WebSearchSource:
     def _page_text(self, url: str) -> tuple[str, str]:
         """(text, error). A failed page fetch is not a failed query — the result
         is still real — so this reports rather than raises."""
-        headers = {"User-Agent": self.user_agent} if self.user_agent else {}
+        headers = {"User-Agent": self.user_agent or _DEFAULT_USER_AGENT}
         try:
             resp = requests.get(url, headers=headers, timeout=self.page_timeout)
         except requests.RequestException as exc:
@@ -750,7 +784,7 @@ def build(cfg: dict) -> Source:
         delay_seconds=float(cfg.get("delay_seconds", 1.1)),
         timeout=int(cfg.get("timeout", 30)),
         page_timeout=int(cfg.get("page_timeout", 20)),
-        user_agent=cfg.get("user_agent", ""),
+        user_agent=str(cfg.get("user_agent") or _DEFAULT_USER_AGENT),
         self_identification=self_identification,
         passage_chars=int(cfg.get("passage_chars", _DEFAULT_PASSAGE_CHARS)),
         max_passages_per_page=int(cfg.get("max_passages_per_page", 5)),

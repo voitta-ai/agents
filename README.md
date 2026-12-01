@@ -781,6 +781,17 @@ than concluding it; centred, it reached back into the vendor copy above the
 comment. A window can still straddle two comments, and a person reads the lead
 either way.
 
+Pages are fetched by this source itself, with its own descriptive User-Agent,
+and parsed with the standard library. That is deliberate twice over. A client
+that sets no User-Agent gets its HTTP library's default, and Cloudflare answers
+that with 403 "error code: 1010" on the sites this funnel is meant to read, so
+every page would come back refused and the run would look broken rather than
+mis-headered. And the fetch must not be routed through a scraping service:
+Firecrawl's scrape picks a provider by itself, so that change would quietly
+make this a client of a third-party scraper. The search backends are different
+and unaffected — they return titles, snippets and URLs, and nothing fetches a
+page on this source's behalf.
+
 Two matches collapse into one passage only when they read as one person's
 sentence: nothing ends a sentence between them, and they are within
 `same_comment_chars` (200 by default). "I own a bakery and I run a second shop"
