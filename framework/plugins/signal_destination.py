@@ -135,6 +135,23 @@ class SignalDestination:
 
 @register_destination("signal-messenger")
 def build(cfg: dict) -> Destination:
+    # Before the transport: these are typos in a config, knowable without
+    # reading a token file or looking for a binary.
+    title_only = cfg.get("title_only", False)
+    if not isinstance(title_only, bool):
+        raise RuntimeError(f"{_LABEL}: 'title_only' must be true or false")
+
+    sources = cfg.get("sources")
+    if sources is None:
+        sources = []
+    if not isinstance(sources, list) or any(
+        not isinstance(item, str) or not item.strip() for item in sources
+    ):
+        raise RuntimeError(
+            f"{_LABEL}: 'sources' must be a list of non-empty source names, "
+            f"got {sources!r}"
+        )
+
     timeout = int(cfg.get("timeout", 120))
     transport = transport_from_config(cfg, _LABEL, timeout)
 
@@ -153,21 +170,6 @@ def build(cfg: dict) -> Destination:
     # label in front of every message has fewer bytes to give the footer, and
     # a check against the constant would pass a footer the run then cannot fit.
     check_footer(footer, f"{_LABEL}: 'footer'", limit=transport.limit)
-
-    title_only = cfg.get("title_only", False)
-    if not isinstance(title_only, bool):
-        raise RuntimeError(f"{_LABEL}: 'title_only' must be true or false")
-
-    sources = cfg.get("sources")
-    if sources is None:
-        sources = []
-    if not isinstance(sources, list) or any(
-        not isinstance(item, str) or not item.strip() for item in sources
-    ):
-        raise RuntimeError(
-            f"{_LABEL}: 'sources' must be a list of non-empty source names, "
-            f"got {sources!r}"
-        )
 
     retval = SignalDestination(
         transport=transport,
