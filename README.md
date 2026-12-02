@@ -1054,6 +1054,27 @@ an unregistered account or a group id this account is not in costs a subprocess
 and the account lock to verify, so it is left to fail on the first send rather
 than on every run that sends nothing.
 
+#### One source to one group, and a title in place of the text
+
+Two options narrow what a Signal destination sends, for a `fanout` that gives
+one source a group of its own:
+
+```json
+{
+  "type": "signal-messenger",
+  "sources": ["<child name of a multi source>"],
+  "title_only": true,
+  "min_score": 60
+}
+```
+
+`sources` lists the child names of a `multi` source this destination accepts;
+everything else is dropped before it is rendered. Leave it out to accept every
+source. `title_only` sends the score, the signal's title, its link and the
+reasons, for a source whose terms do not allow its posts to be copied. A signal
+that carries no title sends the score and the link: it never falls back to the
+full text.
+
 #### Two transports, because only one process can hold the account
 
 `transport` picks how the message leaves. The default, `signal-cli`, is the
