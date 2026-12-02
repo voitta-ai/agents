@@ -1075,6 +1075,11 @@ reasons, for a source whose terms do not allow its posts to be copied. A signal
 that carries no title sends the score and the link: it never falls back to the
 full text.
 
+The reasons are the scorer's own notes, and a model explaining a score can
+quote a few words of what it read. `title_only` does not touch them. Set
+`"show_reasons": false` beside it when even a quoted phrase must not be sent.
+An empty `sources` list is refused at build rather than read as every source.
+
 #### Two transports, because only one process can hold the account
 
 `transport` picks how the message leaves. The default, `signal-cli`, is the

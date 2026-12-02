@@ -141,15 +141,18 @@ def build(cfg: dict) -> Destination:
     if not isinstance(title_only, bool):
         raise RuntimeError(f"{_LABEL}: 'title_only' must be true or false")
 
-    sources = cfg.get("sources")
-    if sources is None:
-        sources = []
-    if not isinstance(sources, list) or any(
-        not isinstance(item, str) or not item.strip() for item in sources
+    # Only an absent key means every source. An empty list or a null is what
+    # a config is left with when its last source is removed, and reading that
+    # as "every source" would open a one-source group to all of them.
+    sources = cfg.get("sources", [])
+    if "sources" in cfg and (
+        not isinstance(sources, list)
+        or not sources
+        or any(not isinstance(item, str) or not item.strip() for item in sources)
     ):
         raise RuntimeError(
-            f"{_LABEL}: 'sources' must be a list of non-empty source names, "
-            f"got {sources!r}"
+            f"{_LABEL}: 'sources' must be a non-empty list of source names, "
+            f"got {sources!r}; leave the key out to accept every source"
         )
 
     timeout = int(cfg.get("timeout", 120))
