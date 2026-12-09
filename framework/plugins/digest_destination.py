@@ -292,6 +292,17 @@ class DigestDestination:
         always got rather than a prompt newly seasoned with whatever its scorer
         writes into `reasons` ("matched keyword X", for the regex scorer).
 
+        `meta["from"]` is appended to the item's head when a source sets it,
+        because without it the model cannot say who to follow up with. Only the
+        mail source carries that key today, so this reads as a mail rule, but it
+        is deliberately keyed on the field rather than on the source. The sender
+        is NOT folded into `meta["title"]` at the source instead: the slack
+        destination's compact mode replaces an item's whole body with the title,
+        so inventing a title for mail would silently truncate every existing
+        mail route to one line. The duplicate-suppression check below still
+        compares the body against the bare head, so a single-line message is not
+        repeated just because a sender was appended to it.
+
         `show_scores: true` unties the two (issue #57). An agent can want the
         model to *rank and explain* without wanting it to *filter*: the meetups
         digest groups events into tiers by score and prints one reason line per
@@ -306,7 +317,9 @@ class DigestDestination:
         for scored in self._buffered[: self.max_signals]:
             sig = scored.signal
             head = (sig.meta or {}).get("title") or sig.text.splitlines()[0]
-            line = f"- [{scored.score}] {head}" if show_scores else f"- {head}"
+            sender = str((sig.meta or {}).get("from") or "").strip()
+            shown = f"{head} - from {sender}" if sender else head
+            line = f"- [{scored.score}] {shown}" if show_scores else f"- {shown}"
             if sig.url:
                 line += f" ({sig.url})"
             if show_scores and scored.reasons:
