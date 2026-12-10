@@ -67,6 +67,36 @@ class AgentConfig:
         retval = self.workspace / STATE_DIRNAME / SEEN_FILENAME
         return retval
 
+    @property
+    def reraise_after_hours(self) -> float | None:
+        """Hours after which an already-sent signal is offered again, or None.
+
+        Top-level and optional, because it is a property of the route rather
+        than of any one component: the source still has to be fetching the item
+        for a re-raise to be possible at all, and it is the destination that has
+        to say something sensible about it. Absent means the dedupe behaviour
+        the framework has always had.
+
+        Fan-out is per workspace, each child with its own `seen.json`, so this
+        is already per route: one child wanting a stale-thread section does not
+        make its siblings re-raise.
+        """
+        raw = self.raw.get("reraise_after_hours")
+        if raw is None:
+            return None
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise ConfigError(
+                f"{self.path}: 'reraise_after_hours' must be a number of hours"
+            )
+        if raw <= 0:
+            # Zero or negative would re-raise everything the source still
+            # returns on every run, which is a mail loop rather than a feature.
+            raise ConfigError(
+                f"{self.path}: 'reraise_after_hours' must be greater than 0"
+            )
+        retval = float(raw)
+        return retval
+
 
 def default_workspaces_root() -> Path:
     """Where workspaces live when only an agent name is given.

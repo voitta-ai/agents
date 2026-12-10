@@ -319,6 +319,9 @@ class DigestDestination:
             head = (sig.meta or {}).get("title") or sig.text.splitlines()[0]
             sender = str((sig.meta or {}).get("from") or "").strip()
             shown = f"{head} - from {sender}" if sender else head
+            first_seen = str((sig.meta or {}).get("first_seen") or "").strip()
+            if first_seen:
+                shown = f"{shown} - first seen {first_seen[:10]}"
             line = f"- [{scored.score}] {shown}" if show_scores else f"- {shown}"
             if sig.url:
                 line += f" ({sig.url})"
