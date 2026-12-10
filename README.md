@@ -112,7 +112,7 @@ is then not a deploy, and nothing an agent writes lands in the working tree.
     llm.json                     the deployment's LLM waterfall (see below)
   <agent-name>/
     config.json                  the agent's declaration; the only file a human edits
-    state/seen.json              SeenStore dedupe state (default; --state overrides)
+    state/seen.json              SeenStore dedupe state, id -> raise dates (default; --state overrides)
     state/llm-parked.json        vendors parked for budget exhaustion, with expiries
     logs/                        run.log / run.error.log (and approvals.*) when scheduled
 ```
@@ -763,6 +763,53 @@ few bad runs, and dating one meant reading `state/seen.json`'s mtime and the
 launchd plist instead. Deriving the times from the plist's
 `StartCalendarInterval` is worse than it looks — it yields the times a run
 *should* have had, which is not when it ran.
+
+### An item can be raised again later
+
+Dedupe marks a signal seen at send, so by default an item is reported exactly
+once and that report is the only chance anyone gets to act on it. That is right
+for a stream of leads and wrong for anything whose job is follow-ups: a digest
+cannot say "this has been sitting for three days", and an item nobody acts on is
+not deprioritised, it is never mentioned again.
+
+`reraise_after_hours` offers an item again once that many hours have passed
+since it was last raised, provided the source still returns it:
+
+```json
+{
+  "agent": "mailbox",
+  "reraise_after_hours": 72
+}
+```
+
+It is top level because it belongs to the route rather than to any one
+component: the source has to still be fetching the item for a re-raise to be
+possible, and the destination has to say something sensible about it. Fan-out is
+per workspace, each child with its own `seen.json`, so this is already per
+route - one child wanting a stale-thread section does not make its siblings
+re-raise.
+
+A re-raised signal carries `meta["first_seen"]`, and the digest renders it as
+`- first seen <date>` on the item, so the model can describe a three-day-old
+thread as the old thing it is instead of narrating it as new. The runner also
+prints a `reraised id=... first_seen=...` line per item. Because `last` moves
+forward on every raise, an item comes back at most once per interval rather than
+on every run after it.
+
+Leaving the key out keeps the behaviour the framework has always had. Two things
+are deliberately *not* re-raised even with it set: an id recorded before dates
+were stored (see below), and an id whose stored date is unreadable. Both mean
+"seen, date unknown", which suppresses.
+
+`state/seen.json` changed shape to carry those dates - from a flat list of ids
+to an object keyed by id - and no operator step is needed in either direction.
+An old flat list is read as "seen, date unknown", so upgrading and running
+without a config change sends exactly what it sent before, rather than treating
+the whole backlog as seen *now* and starting a re-raise clock that fires later
+for no visible reason. A downgrade is also safe: the previous implementation did
+`set(json.loads(...))`, and a set over a JSON object yields its keys, so an
+older framework pointed at a new file recovers the right id set and loses only
+the dates.
 
 ### A route can select its source, and decline to draft
 

@@ -135,7 +135,7 @@ def _run_workspace(args: argparse.Namespace) -> int:
     destination = build_destination(cfg.destination)
 
     state_path = Path(args.state) if args.state else cfg.default_state_path
-    seen = SeenStore(state_path)
+    seen = SeenStore(state_path, cfg.reraise_after_hours)
 
     retval = run(source, scorer, destination, seen, cfg.agent)
     return retval

@@ -172,6 +172,20 @@ def run(
         for signal in signals:
             if dedupe and seen.has(signal.id):
                 continue
+            # A signal the store already holds but is no longer suppressing is
+            # a re-raise (issue #180). The destination is told so, because a
+            # digest that cannot tell a first sighting from a three-day-old
+            # thread will describe the latter as though it had just arrived.
+            if dedupe:
+                first_seen = seen.first_seen(signal.id)
+                if first_seen:
+                    signal.meta = dict(signal.meta or {})
+                    signal.meta["first_seen"] = first_seen
+                    print(
+                        f"agent={agent_name} reraised id={signal.id}"
+                        f" first_seen={first_seen}",
+                        file=sys.stderr,
+                    )
             try:
                 scored = scorer.score(signal)
             except ScoreError as exc:
