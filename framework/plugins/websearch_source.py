@@ -163,6 +163,21 @@ tracking junk are kept, because on plenty of event sites the id *is* a query
 parameter (`?event_id=123`), and stripping it would collapse every event on the
 site into one signal — a silent loss, which is worse than a duplicate.
 
+### When the page is a calendar: `"dedupe": false`
+
+Keying on the URL assumes a page is one item. A chamber's events page is not: its
+URL never changes while the events on it do, so once it has been sent it is
+marked seen and its later events are never read. A weekly digest built on such
+pages sees only the few URLs that are new that week, and reports an empty week
+while the calendars it already knows are full.
+
+`"dedupe": false` makes the runner skip the seen store for this source, as it
+does for the `ics` source: every run scores and delivers everything the queries
+return. Use it for a digest of what is on now, where repetition is prevented by
+events passing and not by marking pages seen. The cost is that every run scores
+every page again, so it suits a weekly schedule and not an hourly one. Under a
+`multi` source one child with `dedupe: false` turns dedupe off for the whole run.
+
 ## Failures
 
 Per-query, mirroring the reddit source's `feed_errors`: a query that fails is
@@ -401,7 +416,14 @@ class WebSearchSource:
         passage_chars: int = _DEFAULT_PASSAGE_CHARS,
         max_passages_per_page: int = 5,
         same_comment_chars: int = _DEFAULT_SAME_COMMENT_CHARS,
+        dedupe: bool = True,
     ):
+        # Read by the runner through getattr, like the ics source's: False makes
+        # it skip the SeenStore for this source's signals. The id is the page's
+        # URL, which is right when a page is one item (a post, a listing) and
+        # wrong when the page is a calendar: the URL stays the same while the
+        # events on it change, so a calendar seen once is never read again.
+        self.dedupe = dedupe
         self.api_key = api_key
         self.queries = queries
         self.backend = backend
@@ -770,6 +792,10 @@ def build(cfg: dict) -> Source:
             )
         self_identification = [p.strip() for p in self_identification]
 
+    dedupe = cfg.get("dedupe", True)
+    if not isinstance(dedupe, bool):
+        raise RuntimeError("websearch source: 'dedupe' must be true or false")
+
     retval = WebSearchSource(
         api_key=api_key,
         queries=[q.strip() for q in queries],
@@ -791,5 +817,6 @@ def build(cfg: dict) -> Source:
         same_comment_chars=int(
             cfg.get("same_comment_chars", _DEFAULT_SAME_COMMENT_CHARS)
         ),
+        dedupe=dedupe,
     )
     return retval
