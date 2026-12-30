@@ -332,6 +332,26 @@ def _on_failure(kwargs: dict) -> None:
     client._record_failure(name, exc)
 
 
+def _stop_detail(resp: Any, content: str) -> str:
+    """How a reply ended, in one phrase: finish reason, output tokens, length.
+
+    `finish_reason=length` with the output tokens at the limit is a reply cut
+    off by `max_tokens`; a reasoning model can spend that whole budget before
+    writing a visible character, which is how an empty completion happens on a
+    rung that is otherwise healthy. Fields a provider leaves out are omitted.
+    """
+    parts = []
+    finish = getattr(resp.choices[0], "finish_reason", None)
+    if finish:
+        parts.append(f"finish_reason={finish}")
+    tokens = getattr(getattr(resp, "usage", None), "completion_tokens", None)
+    if isinstance(tokens, int):
+        parts.append(f"{tokens} output tokens")
+    parts.append(f"{len(content)} chars")
+    retval = ", ".join(parts)
+    return retval
+
+
 class LLMClient:
     def __init__(
         self,
@@ -352,6 +372,10 @@ class LLMClient:
         self.temperature = temperature
         # Which rung actually answered, for the caller to report.
         self.model_used: str | None = None
+        # How the last reply ended (finish reason, output tokens, length), for a
+        # caller that could not read it. A reply cut off by the token limit and
+        # one the model simply wrote badly look the same in the text alone.
+        self.stop: str | None = None
         self._token = uuid.uuid4().hex[:12]
         self._router: Any = None
         self._router_vendors: tuple[str, ...] | None = None
@@ -564,9 +588,10 @@ class LLMClient:
             vendor = self._answered_by(resp)
             label = f"{vendor.name} ({vendor.model})" if vendor else str(resp.model)
             content = (resp.choices[0].message.content or "").strip()
+            stop = _stop_detail(resp, content)
             if content:
                 break
-            self._failures[vendor.name if vendor else label] = "empty completion"
+            self._failures[vendor.name if vendor else label] = f"empty completion ({stop})"
             # Without knowing which row answered, the rest of the chain has no
             # starting point, so this ends the walk.
             pos = next(
@@ -581,6 +606,7 @@ class LLMClient:
             reasons = "; ".join(f"{name}: {reason}" for name, reason in self._failures.items())
             _say(f"answered by {label} after {reasons}")
         self.model_used = label
+        self.stop = stop
         retval = content
         return retval
 

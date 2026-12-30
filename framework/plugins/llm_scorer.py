@@ -405,11 +405,23 @@ class LLMScorer:
         retval = (int(number), reasons)
         return retval
 
+    def _stop(self) -> str:
+        """How the last reply ended, bracketed for an error line; empty if the client does not say.
+
+        The reply text in the error is cut to 200 characters, so without this a
+        reply the token limit cut short and a long reply that is not valid JSON
+        read the same in the log.
+        """
+        stop = getattr(self.llm, "stop", None)
+        retval = f" [{stop}]" if stop else ""
+        return retval
+
     def _one_pass(self, user: str | dict) -> tuple[int, list[str]]:
         reply = self._send(user)
         try:
             score, reasons = self._read(reply)
         except LLMScoreError as first:
+            first_stop = self._stop()
             # One retry, with the format restated. A model that drifted into
             # prose once often answers cleanly when told so; a second miss is
             # this signal's problem and goes to the runner as a ScoreError.
@@ -421,7 +433,8 @@ class LLMScorer:
                 score, reasons = self._read(reply)
             except LLMScoreError as second:
                 raise LLMScoreError(
-                    f"unreadable reply after one retry; first: {first}; retry: {second}"
+                    f"unreadable reply after one retry; first: {first}{first_stop}; "
+                    f"retry: {second}{self._stop()}"
                 ) from second
         retval = (max(self.floor, min(self.ceiling, score)), reasons)
         return retval
